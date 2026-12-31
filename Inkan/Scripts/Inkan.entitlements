@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The Keychain keeps the device key under this group. Never change it: the
+	     app would not find the key and make a new one. Signed with this group
+	     again, it would find the old key, take the new counter for tampered
+	     with, and wipe the wallet. -->
+	<key>application-identifier</key>
+	<string>com.phrontizo.inkan</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>com.phrontizo.inkan</string>
+	</array>
+</dict>
+</plist>

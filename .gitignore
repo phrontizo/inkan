@@ -1,0 +1,25 @@
+.DS_Store
+*.log
+Inkan/build/
+# What the library builds make. It contains the paths of the Mac it was built on.
+Inkan/Libraries/build/lib/
+Inkan/Libraries/build/sim/
+Inkan/Libraries/archives.sha256
+Inkan/Inkan.xcodeproj/
+Inkan/Inkan/Crypto/INKBuildConfig.h
+__pycache__/
+
+# Written by each test run, with the keys of random wallets
+Inkan/InkanTests/Fixtures/
+
+# Environment files (may contain secrets)
+.env*
+
+# Apple signing artifacts
+*.p8
+*.mobileprovision
+*.pem
+*.cer
+
+# Backup files
+*.bak

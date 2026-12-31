@@ -1,0 +1,394 @@
+<mxfile>
+  <diagram name="System Architecture">
+    <mxGraphModel dx="1200" dy="900" grid="1" gridSize="10" pageWidth="1169" pageHeight="827">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+
+        <!-- Cake Wallet (external) -->
+        <mxCell id="cake" value="&lt;b&gt;Cake Wallet&lt;/b&gt;&lt;br&gt;(View-only)" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="40" y="270" width="160" height="80" as="geometry"/>
+        </mxCell>
+
+        <!-- iPhone 4 container -->
+        <mxCell id="iphone" value="&lt;b&gt;iPhone 4 — Inkan&lt;/b&gt;&lt;br&gt;(Air-gapped)" style="rounded=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=12;whiteSpace=wrap;html=1;verticalAlign=top;align=center;container=1;fontStyle=1;strokeWidth=2;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="340" y="30" width="560" height="570" as="geometry"/>
+        </mxCell>
+
+        <!-- UI Layer container -->
+        <mxCell id="ui-layer" value="&lt;b&gt;UI Layer&lt;/b&gt; — Objective-C / UIKit" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=top;align=center;container=1;" vertex="1" parent="iphone">
+          <mxGeometry x="30" y="50" width="500" height="150" as="geometry"/>
+        </mxCell>
+
+        <!-- UI components -->
+        <mxCell id="qr-scan" value="QR Scanner&lt;br&gt;(Camera)" style="rounded=1;fillColor=#FFFFFF;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="ui-layer">
+          <mxGeometry x="20" y="50" width="110" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="qr-display" value="QR Display&lt;br&gt;(Animated)" style="rounded=1;fillColor=#FFFFFF;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="ui-layer">
+          <mxGeometry x="150" y="50" width="110" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="tx-review" value="TX Review&lt;br&gt;&amp;amp; Confirm" style="rounded=1;fillColor=#FFFFFF;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="ui-layer">
+          <mxGeometry x="280" y="50" width="100" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="wallet-ui" value="Wallet&lt;br&gt;Mgmt" style="rounded=1;fillColor=#FFFFFF;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="ui-layer">
+          <mxGeometry x="400" y="50" width="80" height="60" as="geometry"/>
+        </mxCell>
+
+        <!-- Bridge Layer -->
+        <mxCell id="bridge" value="&lt;b&gt;Bridge Layer&lt;/b&gt; — Objective-C++" style="rounded=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="iphone">
+          <mxGeometry x="30" y="230" width="500" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Crypto Layer container -->
+        <mxCell id="crypto-layer" value="&lt;b&gt;Crypto Layer&lt;/b&gt; — C/C++ Static Libraries" style="rounded=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=top;align=center;container=1;" vertex="1" parent="iphone">
+          <mxGeometry x="30" y="310" width="500" height="120" as="geometry"/>
+        </mxCell>
+
+        <!-- Crypto components -->
+        <mxCell id="monero" value="&lt;b&gt;monero_c&lt;/b&gt;&lt;br&gt;ed25519, Keccak, RingCT" style="rounded=1;fillColor=#FFFFFF;strokeColor=#82b366;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="crypto-layer">
+          <mxGeometry x="20" y="40" width="220" height="50" as="geometry"/>
+        </mxCell>
+        <mxCell id="bcur" value="&lt;b&gt;bc-ur Library&lt;/b&gt;&lt;br&gt;Fountain codes, CBOR" style="rounded=1;fillColor=#FFFFFF;strokeColor=#82b366;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="crypto-layer">
+          <mxGeometry x="260" y="40" width="220" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Encrypted Storage -->
+        <mxCell id="storage" value="&lt;b&gt;Encrypted Storage&lt;/b&gt;&lt;br&gt;AES-256-CBC + HMAC-SHA256 | PBKDF2" style="rounded=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="iphone">
+          <mxGeometry x="30" y="460" width="500" height="70" as="geometry"/>
+        </mxCell>
+
+        <!-- Edge: Cake Wallet <-> UI Layer (bidirectional) -->
+        <mxCell id="edge-cake-ui" value="Animated QR&lt;br&gt;(bc-ur)" style="edgeStyle=orthogonalEdgeStyle;fontSize=9;html=1;labelBackgroundColor=#FFFFFF;startArrow=classic;startFill=1;endArrow=classic;endFill=1;strokeWidth=2;strokeColor=#d6b656;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" edge="1" source="cake" target="ui-layer" parent="1">
+          <mxGeometry x="-0.3" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="270" y="310"/>
+              <mxPoint x="270" y="155"/>
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- Edge: UI Layer -> Bridge -->
+        <mxCell id="edge-ui-bridge" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;" edge="1" source="ui-layer" target="bridge" parent="iphone">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Edge: Bridge -> Crypto Layer -->
+        <mxCell id="edge-bridge-crypto" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;" edge="1" source="bridge" target="crypto-layer" parent="iphone">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Edge: Crypto Layer -> Storage -->
+        <mxCell id="edge-crypto-storage" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;" edge="1" source="crypto-layer" target="storage" parent="iphone">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+      </root>
+    </mxGraphModel>
+  </diagram>
+
+  <diagram name="Transaction Signing Flow">
+    <mxGraphModel dx="1200" dy="900" grid="1" gridSize="10" pageWidth="1169" pageHeight="827">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+
+        <!-- Legend -->
+        <mxCell id="legend-cake" value="Cake Wallet" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=9;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="40" y="30" width="100" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="legend-qr" value="QR Transfer" style="rounded=1;fillColor=#f5f5f5;strokeColor=#999999;fontSize=9;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="160" y="30" width="100" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="legend-inkan" value="Inkan" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=9;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="280" y="30" width="100" height="30" as="geometry"/>
+        </mxCell>
+
+        <!-- Row 1: Online to Offline (left to right) -->
+        <mxCell id="step1" value="&lt;b&gt;1&lt;/b&gt;&lt;br&gt;Prepare&lt;br&gt;unsigned TX" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="40" y="110" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="step2" value="&lt;b&gt;2&lt;/b&gt;&lt;br&gt;Display&lt;br&gt;animated QR" style="rounded=1;fillColor=#f5f5f5;strokeColor=#999999;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="230" y="110" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="step3" value="&lt;b&gt;3&lt;/b&gt;&lt;br&gt;Scan QR&lt;br&gt;with camera" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="420" y="110" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="step4" value="&lt;b&gt;4&lt;/b&gt;&lt;br&gt;bc-ur decode&lt;br&gt;reconstruct" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="610" y="110" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="step5" value="&lt;b&gt;5&lt;/b&gt;&lt;br&gt;User reviews&lt;br&gt;TX details" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="800" y="110" width="140" height="70" as="geometry"/>
+        </mxCell>
+
+        <!-- Row 2: Offline to Online (right to left) -->
+        <mxCell id="step6" value="&lt;b&gt;6&lt;/b&gt;&lt;br&gt;Sign TX&lt;br&gt;(spend key)" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="800" y="280" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="step7" value="&lt;b&gt;7&lt;/b&gt;&lt;br&gt;bc-ur encode&lt;br&gt;fountain codes" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="610" y="280" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="step8" value="&lt;b&gt;8&lt;/b&gt;&lt;br&gt;Display&lt;br&gt;animated QR" style="rounded=1;fillColor=#f5f5f5;strokeColor=#999999;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="420" y="280" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="step9" value="&lt;b&gt;9&lt;/b&gt;&lt;br&gt;Scan QR&lt;br&gt;with Cake Wallet" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="230" y="280" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="step10" value="&lt;b&gt;10&lt;/b&gt;&lt;br&gt;Broadcast&lt;br&gt;to network" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="40" y="280" width="140" height="70" as="geometry"/>
+        </mxCell>
+
+        <!-- Row 1 edges (left to right) -->
+        <mxCell id="e-1-2" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="step1" target="step2" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e-2-3" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="step2" target="step3" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e-3-4" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="step3" target="step4" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e-4-5" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="step4" target="step5" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Turn: step5 -> step6 (vertical down) -->
+        <mxCell id="e-5-6" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;strokeWidth=2;" edge="1" source="step5" target="step6" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Row 2 edges (right to left) -->
+        <mxCell id="e-6-7" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="step6" target="step7" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e-7-8" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="step7" target="step8" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e-8-9" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="step8" target="step9" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e-9-10" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="step9" target="step10" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+      </root>
+    </mxGraphModel>
+  </diagram>
+
+  <diagram name="Key Derivation">
+    <mxGraphModel dx="1200" dy="900" grid="1" gridSize="10" pageWidth="1169" pageHeight="827">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+
+        <!-- Legend -->
+        <mxCell id="leg-secret" value="Secret (on-device only)" style="rounded=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=9;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="40" y="30" width="150" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="leg-export" value="Exported to Cake Wallet" style="rounded=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=9;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="210" y="30" width="160" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="leg-backup" value="Backup (also under Settings)" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=9;whiteSpace=wrap;html=1;align=center;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="390" y="30" width="170" height="30" as="geometry"/>
+        </mxCell>
+
+        <!-- Entropy -->
+        <mxCell id="entropy" value="&lt;b&gt;Entropy&lt;/b&gt;&lt;br&gt;monero_c, /dev/urandom" style="rounded=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="340" y="90" width="180" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Seed -->
+        <mxCell id="seed" value="&lt;b&gt;256-bit Seed&lt;/b&gt;" style="rounded=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="370" y="190" width="120" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Mnemonic (side branch) -->
+        <mxCell id="mnemonic" value="&lt;b&gt;25-word Mnemonic&lt;/b&gt;&lt;br&gt;(paper backup)" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="590" y="190" width="160" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Private Spend Key -->
+        <mxCell id="spend-key" value="&lt;b&gt;Private Spend Key&lt;/b&gt;" style="rounded=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="350" y="300" width="160" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Private View Key -->
+        <mxCell id="view-key" value="&lt;b&gt;Private View Key&lt;/b&gt;" style="rounded=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="160" y="420" width="160" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Public Spend Key -->
+        <mxCell id="pub-spend" value="&lt;b&gt;Public Spend Key&lt;/b&gt;" style="rounded=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="540" y="420" width="160" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Public View Key -->
+        <mxCell id="pub-view" value="&lt;b&gt;Public View Key&lt;/b&gt;" style="rounded=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="160" y="530" width="160" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Primary Address -->
+        <mxCell id="address" value="&lt;b&gt;Primary Address&lt;/b&gt;&lt;br&gt;(network byte + keys + checksum)" style="rounded=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=11;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="320" y="640" width="220" height="50" as="geometry"/>
+        </mxCell>
+
+        <!-- Edge: Entropy -> Seed -->
+        <mxCell id="e-ent-seed" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="entropy" target="seed" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Edge: Seed -> Mnemonic (side branch) -->
+        <mxCell id="e-seed-mnem" value="encode" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#d6b656;fontSize=8;html=1;labelBackgroundColor=#FFFFFF;endArrow=classic;endFill=1;dashed=1;" edge="1" source="seed" target="mnemonic" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Edge: Seed -> Spend Key -->
+        <mxCell id="e-seed-spend" value="reduce mod l" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;fontSize=8;html=1;labelBackgroundColor=#FFFFFF;endArrow=classic;endFill=1;" edge="1" source="seed" target="spend-key" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Edge: Spend Key -> View Key -->
+        <mxCell id="e-spend-view" value="Keccak-256 hash + reduce" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;fontSize=8;html=1;labelBackgroundColor=#FFFFFF;endArrow=classic;endFill=1;exitX=0.3;exitY=1;entryX=0.5;entryY=0;" edge="1" source="spend-key" target="view-key" parent="1">
+          <mxGeometry x="-0.3" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="400" y="390"/>
+              <mxPoint x="240" y="390"/>
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- Edge: Spend Key -> Public Spend Key -->
+        <mxCell id="e-spend-pubspend" value="ed25519 x G" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;fontSize=8;html=1;labelBackgroundColor=#FFFFFF;endArrow=classic;endFill=1;exitX=0.7;exitY=1;entryX=0.5;entryY=0;" edge="1" source="spend-key" target="pub-spend" parent="1">
+          <mxGeometry x="0.3" relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="460" y="390"/>
+              <mxPoint x="620" y="390"/>
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- Edge: View Key -> Public View Key -->
+        <mxCell id="e-view-pubview" value="ed25519 x G" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;fontSize=8;html=1;labelBackgroundColor=#FFFFFF;endArrow=classic;endFill=1;" edge="1" source="view-key" target="pub-view" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Edge: Public Spend -> Address -->
+        <mxCell id="e-pubspend-addr" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;entryX=0.7;entryY=0;exitX=0.5;exitY=1;" edge="1" source="pub-spend" target="address" parent="1">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="620" y="610"/>
+              <mxPoint x="470" y="610"/>
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+        <!-- Edge: Public View -> Address -->
+        <mxCell id="e-pubview-addr" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;entryX=0.3;entryY=0;exitX=0.5;exitY=1;" edge="1" source="pub-view" target="address" parent="1">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="240" y="610"/>
+              <mxPoint x="390" y="610"/>
+            </Array>
+          </mxGeometry>
+        </mxCell>
+
+      </root>
+    </mxGraphModel>
+  </diagram>
+
+  <diagram name="Output-Key Image Sync Flow">
+    <mxGraphModel dx="1200" dy="900" grid="1" gridSize="10" pageWidth="1169" pageHeight="827">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+
+        <!-- Legend -->
+        <mxCell id="s-leg-cake" value="Cake Wallet (online)" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=9;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="40" y="30" width="140" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="s-leg-qr" value="QR Transfer" style="rounded=1;fillColor=#f5f5f5;strokeColor=#999999;fontSize=9;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="200" y="30" width="100" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="s-leg-inkan" value="Inkan (air-gapped)" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=9;whiteSpace=wrap;html=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="320" y="30" width="140" height="30" as="geometry"/>
+        </mxCell>
+
+        <!-- Title -->
+        <mxCell id="s-title" value="&lt;b&gt;Why sync is needed:&lt;/b&gt; Cake Wallet sees incoming XMR but cannot tell which outputs are spent without key images from the spend key." style="rounded=0;fillColor=none;strokeColor=none;fontSize=10;whiteSpace=wrap;html=1;align=left;" vertex="1" parent="1">
+          <mxGeometry x="40" y="70" width="700" height="30" as="geometry"/>
+        </mxCell>
+
+        <!-- Phase 1: Export Outputs (Cake Wallet -> Inkan) -->
+        <mxCell id="s-phase1" value="&lt;b&gt;Phase 1: Export Outputs&lt;/b&gt;" style="rounded=0;fillColor=none;strokeColor=none;fontSize=12;whiteSpace=wrap;html=1;align=left;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="120" width="250" height="30" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="s1" value="&lt;b&gt;1&lt;/b&gt;&lt;br&gt;Cake Wallet exports&lt;br&gt;wallet outputs" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="40" y="160" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="s2" value="&lt;b&gt;2&lt;/b&gt;&lt;br&gt;Animated QR&lt;br&gt;(outputs data)" style="rounded=1;fillColor=#f5f5f5;strokeColor=#999999;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="250" y="160" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="s3" value="&lt;b&gt;3&lt;/b&gt;&lt;br&gt;Inkan scans&lt;br&gt;and imports" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="460" y="160" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="s4" value="&lt;b&gt;4&lt;/b&gt;&lt;br&gt;Compute key&lt;br&gt;images using&lt;br&gt;spend key" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="670" y="160" width="140" height="70" as="geometry"/>
+        </mxCell>
+
+        <!-- Phase 1 edges -->
+        <mxCell id="se-1-2" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="s1" target="s2" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="se-2-3" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="s2" target="s3" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="se-3-4" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="s3" target="s4" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Phase 2: Export Key Images (Inkan -> Cake Wallet) -->
+        <mxCell id="s-phase2" value="&lt;b&gt;Phase 2: Export Key Images&lt;/b&gt;" style="rounded=0;fillColor=none;strokeColor=none;fontSize=12;whiteSpace=wrap;html=1;align=left;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="280" width="250" height="30" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="s5" value="&lt;b&gt;5&lt;/b&gt;&lt;br&gt;Inkan displays&lt;br&gt;key images QR" style="rounded=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="670" y="320" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="s6" value="&lt;b&gt;6&lt;/b&gt;&lt;br&gt;Animated QR&lt;br&gt;(key images)" style="rounded=1;fillColor=#f5f5f5;strokeColor=#999999;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="460" y="320" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="s7" value="&lt;b&gt;7&lt;/b&gt;&lt;br&gt;Cake Wallet scans&lt;br&gt;and imports" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="250" y="320" width="140" height="70" as="geometry"/>
+        </mxCell>
+        <mxCell id="s8" value="&lt;b&gt;8&lt;/b&gt;&lt;br&gt;Cake Wallet now shows&lt;br&gt;accurate balance" style="rounded=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=10;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;" vertex="1" parent="1">
+          <mxGeometry x="40" y="320" width="140" height="70" as="geometry"/>
+        </mxCell>
+
+        <!-- Phase 2 edges -->
+        <mxCell id="se-5-6" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="s5" target="s6" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="se-6-7" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="s6" target="s7" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="se-7-8" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;" edge="1" source="s7" target="s8" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Connecting edge: Phase 1 -> Phase 2 (step 4 -> step 5) -->
+        <mxCell id="se-4-5" style="edgeStyle=orthogonalEdgeStyle;strokeColor=#666666;endArrow=classic;endFill=1;strokeWidth=2;" edge="1" source="s4" target="s5" parent="1">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+
+        <!-- Explanatory notes -->
+        <mxCell id="s-note1" value="Outputs = on-chain TX outputs&lt;br&gt;belonging to your wallet" style="rounded=0;fillColor=none;strokeColor=#999999;fontSize=9;whiteSpace=wrap;html=1;align=center;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="230" y="250" width="180" height="30" as="geometry"/>
+        </mxCell>
+        <mxCell id="s-note2" value="Key images = cryptographic proof&lt;br&gt;of spend status (no key revealed)" style="rounded=0;fillColor=none;strokeColor=#999999;fontSize=9;whiteSpace=wrap;html=1;align=center;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="440" y="410" width="200" height="30" as="geometry"/>
+        </mxCell>
+
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

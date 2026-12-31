@@ -1,0 +1,3 @@
+[submodule "inkan-signer/Libraries/monero_c"]
+	path = Inkan/Libraries/monero_c
+	url = https://github.com/mrcyjanek/monero_c.git

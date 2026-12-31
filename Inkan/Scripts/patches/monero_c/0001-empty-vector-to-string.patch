@@ -1,0 +1,45 @@
+vectorToString() returns a terminated, freeable string for an empty list.
+
+For an empty list of numbers it returned a one-byte heap buffer without the
+terminating NUL, so reading the amounts or fees of an unsigned transaction
+that holds no transactions ran past the buffer. For an empty list of sets it
+returned a literal, which callers pass to MONERO_free().
+
+Follows https://github.com/MrCyjaneK/monero_c/pull/204 (commit c6b057a).
+Drop this file once the pinned monero_c includes that change.
+
+diff --git a/monero_libwallet2_api_c/src/main/cpp/helpers.cpp b/monero_libwallet2_api_c/src/main/cpp/helpers.cpp
+index 5cacfdc..5dee8c9 100644
+--- a/monero_libwallet2_api_c/src/main/cpp/helpers.cpp
++++ b/monero_libwallet2_api_c/src/main/cpp/helpers.cpp
+@@ -93,6 +93,10 @@ const char* vectorToString(const std::vector<std::string>& vec, const std::strin
+ }
+ 
+ const char* vectorToString(const std::vector<uint32_t>& vec, const std::string separator) {
++    if (vec.empty()) {
++        return strdup("");
++    }
++
+     // Calculate the size needed for the result string
+     size_t size = 0;
+     for (size_t i = 0; i < vec.size(); ++i) {
+@@ -128,6 +132,10 @@ const char* vectorToString(const std::vector<uint32_t>& vec, const std::string s
+ }
+ 
+ const char* vectorToString(const std::vector<uint64_t>& vec, const std::string separator) {
++    if (vec.empty()) {
++        return strdup("");
++    }
++
+     // Calculate the size needed for the result string
+     size_t size = 0;
+     for (size_t i = 0; i < vec.size(); ++i) {
+@@ -165,7 +173,7 @@ const char* vectorToString(const std::vector<uint64_t>& vec, const std::string s
+ const char* vectorToString(const std::vector<std::set<uint32_t>>& vec, const std::string separator) {
+     // Check if the vector is empty
+     if (vec.empty()) {
+-        return "";
++        return strdup("");
+     }
+ 
+     // Use a stringstream to concatenate sets with commas and individual elements with spaces

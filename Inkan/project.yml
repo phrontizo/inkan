@@ -1,0 +1,124 @@
+name: Inkan
+options:
+  bundleIdPrefix: com.phrontizo
+  # iOS 15.0 for Xcode simulator testing only; build-app.sh targets iOS 7.0 (armv7)
+  deploymentTarget:
+    iOS: "15.0"
+
+settings:
+  base:
+    HEADER_SEARCH_PATHS:
+      - $(PROJECT_DIR)/Libraries/build/include
+      - $(PROJECT_DIR)/Inkan
+      - $(PROJECT_DIR)/Inkan/Theme
+      - $(PROJECT_DIR)/Inkan/Logo
+      - $(PROJECT_DIR)/Inkan/Crypto
+      - $(PROJECT_DIR)/Inkan/Storage
+      - $(PROJECT_DIR)/Inkan/QR
+      - $(PROJECT_DIR)/Inkan/Utilities
+      - $(PROJECT_DIR)/Inkan/ViewControllers
+    # Compiler warning flags — security-sensitive codebase, catch issues early
+    GCC_TREAT_WARNINGS_AS_ERRORS: "YES"
+    GCC_WARN_UNINITIALIZED_AUTOS: YES_AGGRESSIVE
+    GCC_WARN_UNUSED_VARIABLE: "YES"
+    GCC_WARN_UNUSED_FUNCTION: "YES"
+    GCC_WARN_SHADOW: "YES"
+    GCC_WARN_64_TO_32_BIT_CONVERSION: "YES"
+    GCC_WARN_ABOUT_RETURN_TYPE: YES_ERROR
+    GCC_WARN_UNDECLARED_SELECTOR: "YES"
+    GCC_NO_COMMON_BLOCKS: "YES"
+    CLANG_WARN_IMPLICIT_SIGN_CONVERSION: "NO"
+    CLANG_WARN_SUSPICIOUS_MOVE: "YES"
+    CLANG_WARN_DOCUMENTATION_COMMENTS: "NO"
+    CLANG_WARN_EMPTY_BODY: "YES"
+    CLANG_WARN_BOOL_CONVERSION: "YES"
+    CLANG_WARN_CONSTANT_CONVERSION: "YES"
+    CLANG_WARN_ENUM_CONVERSION: "YES"
+    CLANG_WARN_INT_CONVERSION: "YES"
+    CLANG_WARN_UNREACHABLE_CODE: "YES"
+    CLANG_WARN_OBJC_ROOT_CLASS: YES_ERROR
+    CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING: "YES"
+    CLANG_WARN_COMMA: "YES"
+    CLANG_WARN_NON_LITERAL_NULL_CONVERSION: "YES"
+    CLANG_WARN_STRICT_PROTOTYPES: "YES"
+    CLANG_WARN_INFINITE_RECURSION: "YES"
+    # Suppress deprecation warnings: we intentionally use UIAlertView /
+    # UIActivityIndicatorViewStyleWhiteLarge because the real target is
+    # iOS 7.1.2 (iPhone 4) where the modern replacements don't exist.
+    GCC_WARN_ABOUT_DEPRECATED_FUNCTIONS: "NO"
+    OTHER_CFLAGS:
+      - -Wall
+      - -Wextra
+      - -Wno-deprecated-implementations
+
+targets:
+  Inkan:
+    type: application
+    platform: iOS
+    sources:
+      - path: Inkan
+        excludes:
+          - "**/*.h"
+          - "**/atomic_shim.c"
+          - "**/INKURBridge.mm"
+    settings:
+      base:
+        INFOPLIST_FILE: Inkan/Resources/Info.plist
+        LD_RUNPATH_SEARCH_PATHS:
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+        OTHER_LDFLAGS:
+          - -lc++
+          - -lc++abi
+          - -lwallet2_api_c
+        LIBRARY_SEARCH_PATHS:
+          - $(PROJECT_DIR)/Libraries/build/sim
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - _LIBCPP_DISABLE_AVAILABILITY=1
+          - BOOST_MATH_DISABLE_THREADS=1
+          # Approximate restore height for xcodegen/simulator builds.
+          # build-app.sh sets its own (RESTORE_HEIGHT there) for the device build.
+          - INK_BUILD_RESTORE_HEIGHT=3700000
+          - "INK_BUILD_DATE=\"2026-03-22\""
+    dependencies: []
+    preBuildScripts:
+      - script: |
+          if [ ! -f "${PROJECT_DIR}/Libraries/build/sim/libwallet2_api_c.dylib" ]; then
+              echo "error: Libraries/build/sim/libwallet2_api_c.dylib is missing: run Inkan/Scripts/build-monero-c-sim.sh first"
+              exit 1
+          fi
+        name: "Check for the simulator library"
+        basedOnDependencyAnalysis: false
+    postBuildScripts:
+      - script: |
+          mkdir -p "${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}"
+          cp "${PROJECT_DIR}/Libraries/build/sim/libwallet2_api_c.dylib" "${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}/"
+        name: "Copy monero_c dylib"
+        # Always copy, so the app carries whichever dylib is in Libraries/build/sim.
+        basedOnDependencyAnalysis: false
+
+  InkanTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: InkanTests
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: "YES"
+        LIBRARY_SEARCH_PATHS:
+          - $(PROJECT_DIR)/Libraries/build/sim
+        OTHER_LDFLAGS:
+          - -lc++
+          - -lwallet2_api_c
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - _LIBCPP_DISABLE_AVAILABILITY=1
+          - BOOST_MATH_DISABLE_THREADS=1
+          # Approximate restore height for xcodegen/simulator builds.
+          # build-app.sh sets its own (RESTORE_HEIGHT there) for the device build.
+          - INK_BUILD_RESTORE_HEIGHT=3700000
+          - "INK_BUILD_DATE=\"2026-03-22\""
+          - "SOURCE_ROOT=\"$(SRCROOT)\""
+    dependencies:
+      - target: Inkan

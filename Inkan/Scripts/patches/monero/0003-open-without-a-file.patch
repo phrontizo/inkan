@@ -1,0 +1,278 @@
+A wallet made without a file opens without a slow hash, and with a small table.
+
+On the iPhone 4, opening the wallet from its 25 words took 15 seconds. Most of
+that was 9,999 subaddress keys and several slow hashes. A wallet that monero_c is
+given no path for does not need the hashes, and can have the subaddresses later.
+For such a wallet only:
+- No key is made from the password. It would encrypt the wallet's file. Storing
+  the wallet in a file later, or anything else that needs that key, is an error;
+  nothing is ever encrypted with an empty key.
+- The key of the ring database is made when something first asks for it, and
+  before the wallet's own keys change.
+- The genesis block is made without looking for its nonce. At its difficulty of 1
+  the search accepts the nonce it is given, so the block and its hash are the same.
+- The table starts with 1 x 1 subaddresses, not 50 x 200, unless the caller has
+  asked for another size. THE CALLER MUST ENLARGE IT, with
+  setSubaddressLookahead(), before it imports outputs or loads, signs or exports
+  anything: outputs and change on other subaddresses are not recognised until then.
+A wallet made with a file, opened from one or loaded from memory, one on a
+hardware device, and one whose keys are kept encrypted in memory behave as before.
+
+setSubaddressLookahead() now gives an error status when it fails. The exception
+used to reach monero_c's C wrapper, which calls abort(). After a failure the
+wallet keeps the size it had, so that the next call tries again.
+
+Follows no upstream change. Keep it when the pin moves, as long as the app gives
+monero_c no path, and check every user of m_cache_key, get_ringdb_key() and
+generate_genesis() again.
+
+diff --git a/src/cryptonote_core/cryptonote_tx_utils.cpp b/src/cryptonote_core/cryptonote_tx_utils.cpp
+index 2b234a1..c75788a 100644
+--- a/src/cryptonote_core/cryptonote_tx_utils.cpp
++++ b/src/cryptonote_core/cryptonote_tx_utils.cpp
+@@ -687,6 +687,7 @@ namespace cryptonote
+       block& bl
+     , std::string const & genesis_tx
+     , uint32_t nonce
++    , bool find_nonce
+     )
+   {
+     //genesis block
+@@ -701,7 +702,7 @@ namespace cryptonote
+     bl.minor_version = CURRENT_BLOCK_MINOR_VERSION;
+     bl.timestamp = 0;
+     bl.nonce = nonce;
+-    miner::find_nonce_for_given_block([](const cryptonote::block &b, uint64_t height, const crypto::hash *seed_hash, unsigned int threads, crypto::hash &hash){
++    if (find_nonce) miner::find_nonce_for_given_block([](const cryptonote::block &b, uint64_t height, const crypto::hash *seed_hash, unsigned int threads, crypto::hash &hash){
+       return cryptonote::get_block_longhash(NULL, b, hash, height, seed_hash, threads);
+     }, bl, 1, 0, NULL);
+     bl.invalidate_hashes();
+diff --git a/src/cryptonote_core/cryptonote_tx_utils.h b/src/cryptonote_core/cryptonote_tx_utils.h
+index 80669d8..5fb5713 100644
+--- a/src/cryptonote_core/cryptonote_tx_utils.h
++++ b/src/cryptonote_core/cryptonote_tx_utils.h
+@@ -159,10 +159,14 @@ namespace cryptonote
+                                       crypto::public_key &out_eph_public_key,
+                                       const bool use_view_tags, crypto::view_tag &view_tag) ;
+ 
++  // The genesis block is the same with and without the search for its nonce: at
++  // its difficulty of 1 every hash is good enough, so the search always stops at
++  // `nonce`, after one slow hash.
+   bool generate_genesis_block(
+       block& bl
+     , std::string const & genesis_tx
+     , uint32_t nonce
++    , bool find_nonce = true
+     );
+ 
+   class Blockchain;
+diff --git a/src/wallet/api/wallet.cpp b/src/wallet/api/wallet.cpp
+index 3cfca93..dd7260c 100644
+--- a/src/wallet/api/wallet.cpp
++++ b/src/wallet/api/wallet.cpp
+@@ -1171,7 +1171,12 @@ void WalletImpl::setRecoveringFromDevice(bool recoveringFromDevice)
+ 
+ void WalletImpl::setSubaddressLookahead(uint32_t major, uint32_t minor)
+ {
+-    m_wallet->set_subaddress_lookahead(major, minor);
++    clearStatus();
++    try {
++        m_wallet->set_subaddress_lookahead(major, minor);
++    } catch (const std::exception &e) {
++        setStatusError(e.what());
++    }
+ }
+ 
+ uint64_t WalletImpl::balance(uint32_t accountIndex) const
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index 484d405..7814f03 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -129,6 +129,8 @@ using namespace cryptonote;
+ 
+ #define SUBADDRESS_LOOKAHEAD_MAJOR 50
+ #define SUBADDRESS_LOOKAHEAD_MINOR 200
++// For a wallet made without a file. Whoever makes one asks for more with set_subaddress_lookahead().
++#define SUBADDRESS_LOOKAHEAD_WITHOUT_FILE 1
+ 
+ #define KEY_IMAGE_EXPORT_FILE_MAGIC "Monero key image export\003"
+ 
+@@ -2051,7 +2053,17 @@ void wallet2::set_subaddress_lookahead(size_t major, size_t minor)
+   if (old_major_lookahead >= major && old_minor_lookahead >= minor)
+     return;
+ 
+-  expand_subaddresses({0, 0});
++  try
++  {
++    expand_subaddresses({0, 0});
++  }
++  catch (...)
++  {
++    // otherwise the next call with the same numbers would do nothing
++    m_subaddress_lookahead_major = old_major_lookahead;
++    m_subaddress_lookahead_minor = old_minor_lookahead;
++    throw;
++  }
+ }
+ //----------------------------------------------------------------------------------------------------
+ /*!
+@@ -4954,8 +4966,28 @@ boost::optional<wallet2::keys_file_data> wallet2::get_keys_file_data(const crypt
+   return keys_file_data;
+ }
+ //----------------------------------------------------------------------------------------------------
++void wallet2::setup_keys_of_new_wallet(const epee::wipeable_string &password)
++{
++  // The keys in memory are encrypted with the password's key only if a user is asked for it.
++  const bool encrypts_keys = m_ask_password == AskPasswordToDecrypt && !m_unattended && !m_watch_only;
++  m_made_without_file = m_wallet_file.empty() && !encrypts_keys;
++  if (m_made_without_file
++      && m_subaddress_lookahead_major == SUBADDRESS_LOOKAHEAD_MAJOR && m_subaddress_lookahead_minor == SUBADDRESS_LOOKAHEAD_MINOR)
++  {
++    m_subaddress_lookahead_major = SUBADDRESS_LOOKAHEAD_WITHOUT_FILE;
++    m_subaddress_lookahead_minor = SUBADDRESS_LOOKAHEAD_WITHOUT_FILE;
++  }
++  setup_keys(password);
++}
++//----------------------------------------------------------------------------------------------------
+ void wallet2::setup_keys(const epee::wipeable_string &password)
+ {
++  // There is no file to encrypt, so no key is made from the password. Every use of that key is
++  // an error (see get_cache_key and verify_password_with_cached_key), and get_ringdb_key() makes
++  // the other one if it is asked for it.
++  if (m_made_without_file)
++    return;
++
+   crypto::chacha_key key;
+   crypto::generate_chacha_key(password.data(), password.size(), key, m_kdf_rounds);
+ 
+@@ -5018,6 +5050,7 @@ const crypto::chacha_key wallet2::get_cache_key()
+   }
+   else
+   {
++    THROW_WALLET_EXCEPTION_IF(m_made_without_file, error::wallet_internal_error, "a wallet made without a file has no cache key");
+     return m_cache_key;
+   }
+ }
+@@ -5031,6 +5064,7 @@ void wallet2::verify_password_with_cached_key(const epee::wipeable_string &passw
+ //----------------------------------------------------------------------------------------------------
+ void wallet2::verify_password_with_cached_key(const crypto::chacha_key &key)
+ {
++  THROW_WALLET_EXCEPTION_IF(m_made_without_file, error::wallet_internal_error, "a wallet made without a file has no password");
+   // We use m_cache_key as a deterministic test to see if given key corresponds to original password
+   const crypto::chacha_key cache_key = derive_cache_key(key, config::HASH_KEY_WALLET_CACHE);
+   THROW_WALLET_EXCEPTION_IF(cache_key != m_cache_key, error::invalid_password);
+@@ -5515,6 +5549,7 @@ bool wallet2::load_keys_buf(const std::string& keys_buf, const epee::wipeable_st
+ 
+   if (r)
+   {
++    m_made_without_file = false;
+     if (!m_is_background_wallet)
+       setup_keys(password);
+     else
+@@ -5762,7 +5797,7 @@ void wallet2::generate(const std::string& wallet_, const epee::wipeable_string&
+ 
+   init_type(hw::device::device_type::SOFTWARE);
+   m_polyseed = true;
+-  setup_keys(password);
++  setup_keys_of_new_wallet(password);
+ 
+   if (recover) {
+       m_refresh_from_block_height = estimate_blockchain_height(restoreHeight > 0 ? restoreHeight : seed.birthday());
+@@ -5853,7 +5888,7 @@ void wallet2::generate(const std::string& wallet_, const epee::wipeable_string&
+   m_multisig_signers = multisig_signers;
+   // wallet is assumed already finalized
+   m_multisig_rounds_passed = multisig::multisig_setup_rounds_required(m_multisig_signers.size(), m_multisig_threshold);
+-  setup_keys(password);
++  setup_keys_of_new_wallet(password);
+ 
+   create_keys_file(wallet_, false, password, m_nettype != MAINNET || create_address_file);
+   setup_new_blockchain();
+@@ -5888,7 +5923,7 @@ crypto::secret_key wallet2::generate(const std::string& wallet_, const epee::wip
+   crypto::secret_key retval = m_account.generate(recovery_param, recover, two_random);
+ 
+   init_type(hw::device::device_type::SOFTWARE);
+-  setup_keys(password);
++  setup_keys_of_new_wallet(password);
+ 
+   // calculate a starting refresh height
+   if(m_refresh_from_block_height == 0 && !recover){
+@@ -5973,7 +6008,7 @@ void wallet2::generate(const std::string& wallet_, const epee::wipeable_string&
+   init_type(hw::device::device_type::SOFTWARE);
+   m_watch_only = true;
+   m_account_public_address = account_public_address;
+-  setup_keys(password);
++  setup_keys_of_new_wallet(password);
+ 
+   create_keys_file(wallet_, true, password, m_nettype != MAINNET || create_address_file);
+ 
+@@ -6009,7 +6044,7 @@ void wallet2::generate(const std::string& wallet_, const epee::wipeable_string&
+   m_account.create_from_keys(account_public_address, spendkey, viewkey);
+   init_type(hw::device::device_type::SOFTWARE);
+   m_account_public_address = account_public_address;
+-  setup_keys(password);
++  setup_keys_of_new_wallet(password);
+ 
+   create_keys_file(wallet_, false, password, create_address_file);
+ 
+@@ -6130,6 +6165,10 @@ std::string wallet2::make_multisig(const epee::wipeable_string &password,
+ 
+   clear();
+ 
++  // the ring database key belongs to the keys of before
++  if (m_made_without_file)
++    get_ringdb_key();
++
+   // account base
+   MINFO("Creating multisig address...");
+   CHECK_AND_ASSERT_THROW_MES(m_account.make_multisig(multisig_account.get_common_privkey(),
+@@ -6238,6 +6277,10 @@ std::string wallet2::exchange_multisig_keys(const epee::wipeable_string &passwor
+   // address
+   m_account_public_address.m_spend_public_key = multisig_account.get_multisig_pubkey();
+ 
++  // the ring database key belongs to the keys of before
++  if (m_made_without_file)
++    get_ringdb_key();
++
+   // account base
+   CHECK_AND_ASSERT_THROW_MES(m_account.make_multisig(multisig_account.get_common_privkey(),
+     multisig_account.get_base_privkey(),
+@@ -6984,6 +7027,9 @@ void wallet2::store()
+ //----------------------------------------------------------------------------------------------------
+ void wallet2::store_to(const std::string &path, const epee::wipeable_string &password, bool force_rewrite_keys)
+ {
++  // before anything is made at the path
++  THROW_WALLET_EXCEPTION_IF(m_made_without_file, error::wallet_internal_error, "a wallet made without a file cannot be stored");
++
+   trim_hashchain();
+ 
+   const bool had_old_wallet_files = !m_wallet_file.empty();
+@@ -16508,7 +16554,7 @@ uint64_t wallet2::get_segregation_fork_height() const
+ }
+ //----------------------------------------------------------------------------------------------------
+ void wallet2::generate_genesis(cryptonote::block& b) const {
+-  cryptonote::generate_genesis_block(b, get_config(m_nettype).GENESIS_TX, get_config(m_nettype).GENESIS_NONCE);
++  cryptonote::generate_genesis_block(b, get_config(m_nettype).GENESIS_TX, get_config(m_nettype).GENESIS_NONCE, !m_made_without_file);
+ }
+ //----------------------------------------------------------------------------------------------------
+ mms::multisig_wallet_state wallet2::get_multisig_wallet_state() const
+diff --git a/src/wallet/wallet2.h b/src/wallet/wallet2.h
+index 40e3738..7bf162a 100644
+--- a/src/wallet/wallet2.h
++++ b/src/wallet/wallet2.h
+@@ -1971,6 +1971,7 @@ private:
+     bool get_ring(const crypto::chacha_key &key, const crypto::key_image &key_image, std::vector<uint64_t> &outs);
+     crypto::chacha_key get_ringdb_key();
+     void setup_keys(const epee::wipeable_string &password);
++    void setup_keys_of_new_wallet(const epee::wipeable_string &password);
+     const crypto::chacha_key get_cache_key();
+     void verify_password_with_cached_key(const epee::wipeable_string &password);
+     void verify_password_with_cached_key(const crypto::chacha_key &key);
+@@ -2161,6 +2162,8 @@ private:
+     crypto::secret_key m_original_view_secret_key;
+ 
+     crypto::chacha_key m_cache_key;
++    // Set for a wallet made without a file. It has no m_cache_key, so it can never be stored.
++    bool m_made_without_file = false;
+     boost::optional<crypto::chacha_key> m_custom_background_key = boost::none;
+     std::shared_ptr<wallet_keys_unlocker> m_encrypt_keys_after_refresh;
+ 

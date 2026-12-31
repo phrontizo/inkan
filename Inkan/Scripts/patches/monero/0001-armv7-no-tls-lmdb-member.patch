@@ -1,0 +1,16 @@
+--- a/src/blockchain_db/lmdb/db_lmdb.cpp	2026-12-29 12:59:42
++++ b/src/blockchain_db/lmdb/db_lmdb.cpp	2026-12-29 12:59:42
+@@ -356,7 +356,13 @@
+ } outtx;
+ 
+ std::atomic<uint64_t> mdb_txn_safe::num_active_txns{0};
++#ifdef thread_local
++// Inkan armv7 build: thread_local is #defined to static (iOS 7 has no TLS on
++// 32-bit ARM), and static is not allowed on an out-of-class member definition.
++uint64_t mdb_txn_safe::num_active_txns_per_thread = 0;
++#else
+ thread_local uint64_t mdb_txn_safe::num_active_txns_per_thread = 0;
++#endif
+ std::atomic_flag mdb_txn_safe::creation_gate = ATOMIC_FLAG_INIT;
+ 
+ mdb_threadinfo::~mdb_threadinfo()

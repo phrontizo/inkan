@@ -1,0 +1,67 @@
+Add MONERO_UnsignedTransaction_dispose(), which deletes an unsigned
+transaction that MONERO_Wallet_loadUnsignedTx() or
+MONERO_Wallet_loadUnsignedTxUR() returned. Until now nothing could, so each
+scanned transaction leaked. NULL is ignored.
+
+Follows https://github.com/MrCyjaneK/monero_c/pull/205 (commit f20e078), less
+its changes to the Dart and TypeScript bindings and to monero_c's own tests,
+which this build does not use.
+Drop this file once the pinned monero_c includes that change.
+
+diff --git a/monero_libwallet2_api_c/monero_libwallet2_api_c.exp b/monero_libwallet2_api_c/monero_libwallet2_api_c.exp
+index d7a404e..c84a760 100644
+--- a/monero_libwallet2_api_c/monero_libwallet2_api_c.exp
++++ b/monero_libwallet2_api_c/monero_libwallet2_api_c.exp
+@@ -14,6 +14,7 @@ _MONERO_PendingTransaction_multisigSignData
+ _MONERO_PendingTransaction_signMultisigTx
+ _MONERO_PendingTransaction_signersKeys
+ _MONERO_PendingTransaction_hex
++_MONERO_UnsignedTransaction_dispose
+ _MONERO_UnsignedTransaction_status
+ _MONERO_UnsignedTransaction_errorString
+ _MONERO_UnsignedTransaction_amount
+diff --git a/monero_libwallet2_api_c/src/main/cpp/monero_checksum.c b/monero_libwallet2_api_c/src/main/cpp/monero_checksum.c
+index 0a83f98..d106eb6 100644
+--- a/monero_libwallet2_api_c/src/main/cpp/monero_checksum.c
++++ b/monero_libwallet2_api_c/src/main/cpp/monero_checksum.c
+@@ -1,5 +1,5 @@
+ #include "monero_checksum.h"
+ 
+-const char * MONERO_wallet2_api_c_h_sha256 = "f1f24af3a9ae7e136c67fbbeffb1af0f7a3dd6cb70a7c43d5bd36a60fdb4a64f";
+-const char * MONERO_wallet2_api_c_cpp_sha256 = "087f2bb11cdbca5f886346850c74f0404a9c371fd1706521e7590dcea21d8af5-22578c3f7d7b4b6dd85ff7daa42a827d97cc53d0";
+-const char * MONERO_wallet2_api_c_exp_sha256 = "0b4c4b51dd956cbc035dababe423b787add156e8f7d0174445d9e2d4cdbac01e";
++const char * MONERO_wallet2_api_c_h_sha256 = "6919184ec03b3177a669973c4147d786363b98053034b2e9434a551c073c5ba9";
++const char * MONERO_wallet2_api_c_cpp_sha256 = "b395cce7fc431713581f1b41c1693fa5faab6b7e1c517fd254cb8298127e1a15-22578c3f7d7b4b6dd85ff7daa42a827d97cc53d0";
++const char * MONERO_wallet2_api_c_exp_sha256 = "9c32b15905fc13b37871786bb3e5614c3ee75f991713543a34425c55b63840b8";
+diff --git a/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.cpp b/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.cpp
+index 7a37dfb..0b2c9f3 100644
+--- a/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.cpp
++++ b/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.cpp
+@@ -199,6 +199,12 @@ const int MONERO_UnsignedTransactionStatus_Ok = 0;
+ const int MONERO_UnsignedTransactionStatus_Error = 1;
+ const int MONERO_UnsignedTransactionStatus_Critical = 2;
+ 
++void MONERO_UnsignedTransaction_dispose(void* unsignedTx_ptr) {
++    DEBUG_START()
++    Monero::UnsignedTransaction *unsignedTx = reinterpret_cast<Monero::UnsignedTransaction*>(unsignedTx_ptr);
++    delete unsignedTx;
++    DEBUG_END()
++}
+ int MONERO_UnsignedTransaction_status(void* unsignedTx_ptr) {
+     DEBUG_START()
+     Monero::UnsignedTransaction *unsignedTx = reinterpret_cast<Monero::UnsignedTransaction*>(unsignedTx_ptr);
+diff --git a/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.h b/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.h
+index eff5c58..d0080f9 100644
+--- a/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.h
++++ b/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.h
+@@ -122,6 +122,10 @@ extern ADDAPI const int MONERO_UnsignedTransactionStatus_Error;
+ extern ADDAPI const int MONERO_UnsignedTransactionStatus_Critical;
+ //     };
+ //     virtual ~UnsignedTransaction() = 0;
++// Dispose of each unsigned transaction returned by MONERO_Wallet_loadUnsignedTx or
++// MONERO_Wallet_loadUnsignedTxUR exactly once, before closing its owning wallet.
++// This includes transactions with errors. NULL is ignored. Do not pass it to MONERO_free.
++extern ADDAPI void MONERO_UnsignedTransaction_dispose(void* unsignedTx_ptr);
+ //     virtual int status() const = 0;
+ extern ADDAPI int MONERO_UnsignedTransaction_status(void* unsignedTx_ptr);
+ //     virtual std::string errorString() const = 0;

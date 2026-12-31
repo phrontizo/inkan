@@ -1,0 +1,198 @@
+A refused import of outputs leaves the wallet as it was.
+
+import_outputs() put each output into the wallet before it had worked out its key
+image. If that failed, for example because the output was on a subaddress outside
+the table, the import was refused but the unfinished output stayed. When the same
+QR code was scanned again and said that the key image was known, the import
+succeeded, with an output that had no usable key image.
+
+Follows https://github.com/monero-project/monero/pull/11545 (in master since
+24 October 2026), which adds an output only once it is complete. One comment in its
+context differs at our pin. One addition: that change still keeps the outputs
+before the one that is refused, and the subaddresses they add to the table. Here a
+refused import changes nothing.
+It covers both formats of outputs, in a QR code of their own (importOutputsUR) and
+inside a transaction, whose outputs are imported when it is signed.
+Drop this file once the pinned Monero includes the pull request and also undoes the
+rest of a refused import.
+
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index 7814f03..d328da1 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -15473,6 +15473,25 @@ std::string wallet2::export_outputs_to_str(bool all, uint32_t start, uint32_t co
+   return magic + ciphertext;
+ }
+ //----------------------------------------------------------------------------------------------------
++namespace
++{
++// Copies some variables and puts the copies back when it goes out of scope, unless keep() was called.
++template <typename... T>
++class undo_unless_kept
++{
++public:
++  explicit undo_unless_kept(T &...variables): m_variables(variables...), m_copies(variables...), m_keep(false) {}
++  undo_unless_kept(const undo_unless_kept&) = delete;
++  undo_unless_kept &operator=(const undo_unless_kept&) = delete;
++  ~undo_unless_kept() { if (!m_keep) m_variables = std::move(m_copies); }
++  void keep() { m_keep = true; }
++private:
++  std::tuple<T &...> m_variables;
++  std::tuple<T...> m_copies;
++  bool m_keep;
++};
++}
++//----------------------------------------------------------------------------------------------------
+ size_t wallet2::import_outputs(const std::tuple<uint64_t, uint64_t, std::vector<tools::wallet2::transfer_details>> &outputs)
+ {
+   PERF_TIMER(import_outputs);
+@@ -15491,14 +15510,10 @@ size_t wallet2::import_outputs(const std::tuple<uint64_t, uint64_t, std::vector<
+   THROW_WALLET_EXCEPTION_IF(offset + output_array.size() > num_outputs, error::wallet_internal_error,
+       "Offset is larger than total outputs");
+ 
++  // An import that fails changes nothing: neither the outputs nor the subaddresses that they add.
++  undo_unless_kept undo(m_transfers, m_key_images, m_pub_keys, m_subaddresses, m_subaddress_labels, m_account_tags);
++
+   const size_t original_size = m_transfers.size();
+-  if (offset + output_array.size() > m_transfers.size())
+-    m_transfers.resize(offset + output_array.size());
+-  else if (num_outputs < m_transfers.size())
+-  {
+-    trim_transfer_maps(num_outputs);
+-    m_transfers.resize(num_outputs);
+-  }
+ 
+   for (size_t i = 0; i < output_array.size(); ++i)
+   {
+@@ -15548,11 +15563,22 @@ process:
+     THROW_WALLET_EXCEPTION_IF(in_ephemeral.pub != out_key,
+         error::wallet_internal_error, "key_image generated ephemeral public key not matched with output_key at index " + boost::lexical_cast<std::string>(i + offset));
+ 
+-    m_key_images[td.m_key_image] = i + offset;
+-    m_pub_keys[td.get_public_key()] = i + offset;
+-    m_transfers[i + offset] = std::move(td);
++    const crypto::key_image key_image = td.m_key_image;
++    const crypto::public_key pub_key = td.get_public_key();
++    if (i + offset < m_transfers.size())
++      m_transfers[i + offset] = std::move(td);
++    else
++      m_transfers.push_back(std::move(td));
++    m_key_images[key_image] = i + offset;
++    m_pub_keys[pub_key] = i + offset;
+   }
+ 
++  if (num_outputs < m_transfers.size())
++  {
++    trim_transfer_maps(num_outputs);
++    m_transfers.resize(num_outputs);
++  }
++  undo.keep();
+   return m_transfers.size();
+ }
+ //----------------------------------------------------------------------------------------------------
+@@ -15574,51 +15600,47 @@ size_t wallet2::import_outputs(const std::tuple<uint64_t, uint64_t, std::vector<
+   THROW_WALLET_EXCEPTION_IF(offset + output_array.size() > num_outputs, error::wallet_internal_error,
+       "Offset is larger than total outputs");
+ 
++  // An import that fails changes nothing: neither the outputs nor the subaddresses that they add.
++  undo_unless_kept undo(m_transfers, m_key_images, m_pub_keys, m_subaddresses, m_subaddress_labels, m_account_tags);
++
+   const size_t original_size = m_transfers.size();
+-  if (offset + output_array.size() > m_transfers.size())
+-    m_transfers.resize(offset + output_array.size());
+-  else if (num_outputs < m_transfers.size())
+-  {
+-    trim_transfer_maps(num_outputs);
+-    m_transfers.resize(num_outputs);
+-  }
+ 
+   for (size_t i = 0; i < output_array.size(); ++i)
+   {
+     exported_transfer_details etd = output_array[i];
+-    transfer_details &td = m_transfers[i + offset];
+-
+-    // setup td with "cheap" loaded data
+-    td.m_block_height = 0;
+-    td.m_txid = crypto::null_hash;
+-    td.m_global_output_index = etd.m_global_output_index;
+-    td.m_spent = etd.m_flags.m_spent;
+-    td.m_frozen = etd.m_flags.m_frozen;
+-    td.m_spent_height = 0;
+-    td.m_mask = rct::identity();
+-    td.m_amount = etd.m_amount;
+-    td.m_rct = etd.m_flags.m_rct;
+-    td.m_key_image_known = etd.m_flags.m_key_image_known;
+-    td.m_key_image_request = etd.m_flags.m_key_image_request;
+-    td.m_key_image_partial = false;
+-    td.m_subaddr_index.major = etd.m_subaddr_index_major;
+-    td.m_subaddr_index.minor = etd.m_subaddr_index_minor;
++    const auto set_cheap_data = [&etd](transfer_details &td) {
++      td.m_block_height = 0;
++      td.m_txid = crypto::null_hash;
++      td.m_global_output_index = etd.m_global_output_index;
++      td.m_spent = etd.m_flags.m_spent;
++      td.m_frozen = etd.m_flags.m_frozen;
++      td.m_spent_height = 0;
++      td.m_mask = rct::identity();
++      td.m_amount = etd.m_amount;
++      td.m_rct = etd.m_flags.m_rct;
++      td.m_key_image_known = etd.m_flags.m_key_image_known;
++      td.m_key_image_request = etd.m_flags.m_key_image_request;
++      td.m_key_image_partial = false;
++      td.m_subaddr_index.major = etd.m_subaddr_index_major;
++      td.m_subaddr_index.minor = etd.m_subaddr_index_minor;
++    };
+ 
+     // skip those we've already imported, or which have different data
+     if (i + offset < original_size)
+     {
+-      bool needs_processing = false;
+-      if (!td.m_key_image_known)
+-        needs_processing = true;
+-      else if (!(etd.m_internal_output_index == td.m_internal_output_index))
+-        needs_processing = true;
+-      else if (!(etd.m_pubkey == td.get_public_key()))
+-        needs_processing = true;
+-
+-      if (!needs_processing)
++      const transfer_details &org_td = m_transfers[i + offset];
++      if (etd.m_flags.m_key_image_known && org_td.m_key_image_known &&
++          etd.m_internal_output_index == org_td.m_internal_output_index &&
++          etd.m_pubkey == org_td.get_public_key())
++      {
++        set_cheap_data(m_transfers[i + offset]);
+         continue;
++      }
+     }
+ 
++    transfer_details td = i + offset < original_size ? m_transfers[i + offset] : transfer_details{};
++    set_cheap_data(td);
++
+     // construct a synthetix tx prefix that has the info we'll need: the output with its pubkey, the tx pubkey in extra
+     td.m_tx = {};
+ 
+@@ -15655,10 +15677,22 @@ size_t wallet2::import_outputs(const std::tuple<uint64_t, uint64_t, std::vector<
+     THROW_WALLET_EXCEPTION_IF(in_ephemeral.pub != out_key,
+         error::wallet_internal_error, "key_image generated ephemeral public key not matched with output_key at index " + boost::lexical_cast<std::string>(i + offset));
+ 
+-    m_key_images[td.m_key_image] = i + offset;
+-    m_pub_keys[td.get_public_key()] = i + offset;
++    const crypto::key_image key_image = td.m_key_image;
++    const crypto::public_key pub_key = td.get_public_key();
++    if (i + offset < m_transfers.size())
++      m_transfers[i + offset] = std::move(td);
++    else
++      m_transfers.push_back(std::move(td));
++    m_key_images[key_image] = i + offset;
++    m_pub_keys[pub_key] = i + offset;
+   }
+ 
++  if (num_outputs < m_transfers.size())
++  {
++    trim_transfer_maps(num_outputs);
++    m_transfers.resize(num_outputs);
++  }
++  undo.keep();
+   return m_transfers.size();
+ }
+ //----------------------------------------------------------------------------------------------------

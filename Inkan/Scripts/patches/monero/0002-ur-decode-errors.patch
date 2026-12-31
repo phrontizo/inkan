@@ -1,0 +1,70 @@
+An unreadable transaction QR gives an error status instead of ending the app.
+
+loadUnsignedTxUR() and submitTransactionUR() decoded the QR's contents outside
+any try block. An exception there reached monero_c's C wrapper, which calls
+abort(). Both now set an error status and return, as importKeyImagesUR() and
+importOutputsUR() already do.
+
+Follows https://github.com/MrCyjaneK/monero_c/pull/201 (commit 8d9d14d), which
+guards the CBOR decoding. Two differences:
+- The try block here also covers the step that parses the decoded bytes, which
+  can throw as well, for example when nothing follows the header.
+- submitTransactionUR() reports contents it cannot parse as an error, not as
+  Status_Ok. monero_c already has that change after our pin (commit 801f81c).
+Drop this file once the pinned monero_c includes all three.
+
+diff --git a/src/wallet/api/wallet.cpp b/src/wallet/api/wallet.cpp
+index a6ef695..3cfca93 100644
+--- a/src/wallet/api/wallet.cpp
++++ b/src/wallet/api/wallet.cpp
+@@ -1379,13 +1379,20 @@ UnsignedTransaction *WalletImpl::loadUnsignedTxUR(const std::string &input) {
+     auto cbor = decoder.result_ur().cbor();
+     auto i = cbor.begin();
+     auto end = cbor.end();
+-    ur::CborLite::decodeBytes(i, end, data);
++    try {
++        ur::CborLite::decodeBytes(i, end, data);
+ 
+-    if (checkBackgroundSync("cannot load tx") || !m_wallet->parse_unsigned_tx_from_str(data, transaction->m_unsigned_tx_set)){
+-        setStatusError(tr("Failed to load unsigned transactions"));
++        if (checkBackgroundSync("cannot load tx") || !m_wallet->parse_unsigned_tx_from_str(data, transaction->m_unsigned_tx_set)){
++            setStatusError(tr("Failed to load unsigned transactions"));
++            transaction->m_status = UnsignedTransaction::Status::Status_Error;
++            transaction->m_errorString = errorString();
++
++            return transaction;
++        }
++    } catch (const std::exception &e) {
++        setStatusError(std::string(tr("Failed to load unsigned transactions: ")) + e.what());
+         transaction->m_status = UnsignedTransaction::Status::Status_Error;
+         transaction->m_errorString = errorString();
+-
+         return transaction;
+     }
+ 
+@@ -1449,14 +1456,19 @@ bool WalletImpl::submitTransactionUR(const string &input) {
+     auto cbor = decoder.result_ur().cbor();
+     auto i = cbor.begin();
+     auto end = cbor.end();
+-    ur::CborLite::decodeBytes(i, end, data);
+-    if (checkBackgroundSync("cannot submit tx"))
+-        return false;
+     std::unique_ptr<PendingTransactionImpl> transaction(new PendingTransactionImpl(*this));
++    try {
++        ur::CborLite::decodeBytes(i, end, data);
++        if (checkBackgroundSync("cannot submit tx"))
++            return false;
+ 
+-    bool r = m_wallet->parse_tx_from_str(data, transaction->m_pending_tx, NULL);
+-    if (!r) {
+-        setStatus(Status_Ok, tr("Failed to load transaction from file"));
++        bool r = m_wallet->parse_tx_from_str(data, transaction->m_pending_tx, NULL);
++        if (!r) {
++            setStatusError(tr("Failed to load transaction from file"));
++            return false;
++        }
++    } catch (const std::exception &e) {
++        setStatusError(std::string(tr("Failed to load transaction: ")) + e.what());
+         return false;
+     }
+ 

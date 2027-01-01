@@ -1,0 +1,11 @@
+#!/bin/sh
+# dpkg runs this before it removes the files.
+#
+#   remove [in-favour PACKAGE VERSION]
+#   upgrade, failed-upgrade, deconfigure ...   preinst does what is needed
+set -e
+
+if [ "$1" = remove ]; then
+    # End the app if it runs
+    killall Inkan 2>/dev/null || true
+fi

@@ -207,7 +207,8 @@ $changed"
 # Builds PACKAGES with SimplyBS, then extracts them (plus native/_/_, whose
 # environment file gen_toolchain.cmake.sh sources; monero_c's Makefile relies
 # on it being left over from an earlier build step) into
-# contrib/depends/HOST and contrib/depends/_native.
+# contrib/depends/HOST and contrib/depends/_native. The archives of HOST then
+# lose the times and the user of the build that made them.
 build_dependencies() {
     local host="$1" packages="$2"
     local sbs_env=(env
@@ -220,6 +221,7 @@ build_dependencies() {
         rm -rf "$DEPENDS_DIR/$host"
         $NICE "${sbs_env[@]}" go run . -host "$host" -package "native/_/_,$packages" -extract
     )
+    python3 "$SCRIPT_DIR/zero-archive-headers.py" "$DEPENDS_DIR/$host/lib"
 }
 
 # setup_build_env HOST
@@ -258,6 +260,45 @@ setup_build_env() {
     grep -q 'set(USE_DEVICE_TREZOR OFF)' "$TOOLCHAIN"
 }
 
+# The text that follows Monero's version number in the library: the commit that
+# monero_c's patches start from. Monero itself would take the last commit, which
+# apply_patches.sh makes with the present time and the git name of the builder.
+version_tag() {
+    echo "${MONERO_COMMIT:0:9}-patched"
+}
+
+# check_version_text LIBRARY
+# Stop unless every version text in LIBRARY is the one above.
+check_version_text() {
+    local found
+    found="$(LC_ALL=C grep -aoE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z-]+' "$1" | LC_ALL=C sort -u)" || true
+    [[ "$found" =~ ^[0-9.]+-"$(version_tag)"$ ]] \
+        || die "the version text in $1 should end in -$(version_tag), but the library has: ${found:-none}"
+}
+
+# list_archives DIRECTORY
+# Every static archive below it, in an order that does not depend on the
+# language settings of whoever builds.
+list_archives() {
+    find "$1" -name '*.a' | LC_ALL=C sort
+}
+
+# combine_archives OUTPUT DIRECTORY
+# Makes one archive of all those below DIRECTORY.
+combine_archives() {
+    local output="$1" directory="$2" archive
+    local archives=()
+    while IFS= read -r archive; do
+        archives+=("$archive")
+    done < <(list_archives "$directory")
+    [ ${#archives[@]} -gt 0 ] || die "no static archives found under $directory"
+    printf '  %s\n' "${archives[@]#$directory/}"
+    mkdir -p "$(dirname "$output")"
+    xcrun libtool -static -no_warning_for_no_symbols -o "$output" "${archives[@]}"
+    # ZERO_AR_DATE leaves the permissions, which come from the builder's umask
+    python3 "$SCRIPT_DIR/zero-archive-headers.py" "$(dirname "$output")"
+}
+
 # cmake_build HOST OUTPUT_MODE [EXTRA_CMAKE_ARGS...]   (sets CMAKE_BUILD_DIR)
 cmake_build() {
     local host="$1" mode="$2"
@@ -273,6 +314,7 @@ cmake_build() {
             -DHOST_ABI="$host" \
             -DOUTPUT_MODE="$mode" \
             -DUSE_DEVICE_TREZOR:BOOL=OFF \
+            -DSOURCE_VERSION_TAG="$(version_tag)" \
             "$@" \
             ../..
         $NICE make -j"$NPROC"

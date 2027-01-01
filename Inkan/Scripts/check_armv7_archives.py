@@ -23,6 +23,7 @@ from check_device_binary import MachO, Malformed, N_EXT, N_SECT, N_TYPE, version
 
 FORBIDDEN = '_fdopendir'
 REQUIRED = {
+    '_MONERO_addSystemEntropy',
     '_MONERO_UnsignedTransaction_dispose',
     '_MONERO_UnsignedTransaction_signUR',
     '_MONERO_PendingTransaction_commitUR',

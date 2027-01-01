@@ -1,0 +1,99 @@
+Change goes to the main address of the account that pays, or nothing is signed.
+
+An unsigned transaction names its change output, and the wallet software that signs
+it takes that output out of what it shows. Until now any address in the wallet's table
+of subaddresses was accepted as change. The table reaches further than what a wallet
+restored from its seed finds: whoever prepared the transaction could send the change to
+a subaddress that no other software looks at, and nothing would have shown it.
+
+Now change that is not zero must go to subaddress 0 of the account that the transaction
+names (subaddr_account), which is where wallet2 itself sends it. That account must be
+one of the first 50, because a restored wallet looks at no more (its lookahead,
+SUBADDRESS_LOOKAHEAD_MAJOR). The table is not asked any more. The check is made when a
+transaction is loaded and again at the start of signing, as before.
+
+The app signs only what it has loaded, so its tests reach the first check and never the
+second. Scripts/check-change-address.cpp checks the second. Run it after a change of the
+pin or of this patch.
+
+parse_unsigned_tx_from_str() passes the reason on instead of returning false, so that
+the user sees it. loadUnsignedTxUR() catches it (0002). load_unsigned_tx(), which reads
+a file, still returns false. wallet_rpc_server.cpp also calls the function; this build
+does not contain it.
+
+Follows no upstream change. Keep it when the pin moves, unless Monero has the same rule.
+
+diff --git a/src/wallet/pending_tx_validation.cpp b/src/wallet/pending_tx_validation.cpp
+index c5dacf3..5af5b4d 100644
+--- a/src/wallet/pending_tx_validation.cpp
++++ b/src/wallet/pending_tx_validation.cpp
+@@ -121,9 +121,11 @@ static bool check_consistent_ins_outs_impl(const std::vector<T> &txes)
+     return true;
+ }
+ //-------------------------------------------------------------------------------------------------------------------
++// A wallet restored from its seed looks for outputs on its first 50 accounts only (SUBADDRESS_LOOKAHEAD_MAJOR).
++static constexpr std::uint32_t MAX_CHANGE_ACCOUNTS = 50;
++//-------------------------------------------------------------------------------------------------------------------
+ static void sanity_check_unsigned_tx(const wallet2::tx_construction_data &tx,
+-    const cryptonote::account_keys &account_keys,
+-    const std::unordered_map<crypto::public_key, cryptonote::subaddress_index> &subaddresses)
++    const cryptonote::account_keys &account_keys)
+ {
+     sanity_check_tx_construction_data(tx);
+ 
+@@ -137,12 +139,11 @@ static void sanity_check_unsigned_tx(const wallet2::tx_construction_data &tx,
+     if (change.amount == 0 && !pays_change)
+         return;
+ 
+-    if (cryptonote::sanity_check_change_address(change.addr, subaddresses, account_keys))
+-        return;
+-
+-    const auto expected_change = account_keys.get_device().get_subaddress(account_keys, {tx.subaddr_account, 0});
+-    CHECK_AND_ASSERT_THROW_MES(change.addr == expected_change,
+-        "sanity_check_unsigned_tx: change address does not belong to the sender account");
++    // Being one of the wallet's own addresses is not enough. Whoever restores the wallet might never look at it.
++    CHECK_AND_ASSERT_THROW_MES(tx.subaddr_account < MAX_CHANGE_ACCOUNTS &&
++        change.addr == account_keys.get_device().get_subaddress(account_keys, {tx.subaddr_account, 0}),
++        "sanity_check_unsigned_tx: change does not go to the main address of the sender account, "
++        "or that account is not one of the first " << MAX_CHANGE_ACCOUNTS);
+ }
+ //-------------------------------------------------------------------------------------------------------------------
+ static void validate_tx_outs(
+@@ -894,12 +895,12 @@ void sanity_check_tx_construction_data(const wallet2::tx_construction_data &tx)
+ //-------------------------------------------------------------------------------------------------------------------
+ void sanity_check_unsigned_tx_set(const std::vector<wallet2::tx_construction_data> &txes,
+     const cryptonote::account_keys &account_keys,
+-    const std::unordered_map<crypto::public_key, cryptonote::subaddress_index> &subaddresses)
++    const std::unordered_map<crypto::public_key, cryptonote::subaddress_index> &/*subaddresses*/)
+ {
+     check_consistent_ins_outs(txes);
+ 
+     for (const auto &tx: txes)
+-        sanity_check_unsigned_tx(tx, account_keys, subaddresses);
++        sanity_check_unsigned_tx(tx, account_keys);
+ }
+ //-------------------------------------------------------------------------------------------------------------------
+ void sanity_check_pending_tx_set(const std::vector<wallet2::pending_tx> &ptxs,
+diff --git a/src/wallet/wallet2.cpp b/src/wallet/wallet2.cpp
+index 237fff1..b7c0ca4 100644
+--- a/src/wallet/wallet2.cpp
++++ b/src/wallet/wallet2.cpp
+@@ -8102,7 +8102,8 @@ bool wallet2::load_unsigned_tx(const std::string &unsigned_filename, unsigned_tx
+     return false;
+   }
+ 
+-  return parse_unsigned_tx_from_str(s, exported_txs);
++  try { return parse_unsigned_tx_from_str(s, exported_txs); }
++  catch (const std::exception&) { return false; } // logged there
+ }
+ //----------------------------------------------------------------------------------------------------
+ bool wallet2::parse_unsigned_tx_from_str(const std::string &unsigned_tx_st, unsigned_tx_set &exported_txs) const
+@@ -8186,7 +8187,7 @@ bool wallet2::parse_unsigned_tx_from_str(const std::string &unsigned_tx_st, unsi
+     catch (const std::exception &e)
+     {
+       LOG_PRINT_L0("Failed to validate unsigned txs: " << e.what());
+-      return false;
++      throw; // so that the user is told the reason
+     }
+   }
+   else

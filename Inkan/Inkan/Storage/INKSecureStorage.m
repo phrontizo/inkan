@@ -1,6 +1,7 @@
 #import "INKSecureStorage.h"
 #import <CommonCrypto/CommonCrypto.h>
 #import <Security/Security.h>
+#import "../Utilities/INKSecurityUtils.h"
 
 static const NSUInteger kSaltLength = 16;
 static const NSUInteger kIVLength = 16;      // AES block size
@@ -23,7 +24,7 @@ static const uint8_t kRecordMagic[4] = { 'I', 'N', 'K', 0x03 };
 @implementation INKSecureStorage
 
 + (NSMutableData *)deriveKeyFromPassphrase:(NSString *)passphrase salt:(NSData *)salt {
-    NSData *passphraseData = [passphrase dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *passphraseData = INKSecretBytes(passphrase, NO);
     NSMutableData *masterKey = [NSMutableData dataWithLength:kMasterKeyLength];
 
     CCStatus status = CCKeyDerivationPBKDF(
@@ -35,6 +36,7 @@ static const uint8_t kRecordMagic[4] = { 'I', 'N', 'K', 0x03 };
         masterKey.mutableBytes, kMasterKeyLength
     );
 
+    [self zeroData:passphraseData];
     if (status != kCCSuccess) return nil;
     return masterKey;
 }
@@ -65,7 +67,7 @@ static const uint8_t kRecordMagic[4] = { 'I', 'N', 'K', 0x03 };
 // Legacy key derivation for backwards compatibility (Issue 287).
 // Old scheme: PBKDF2 -> 64 bytes, split into encKey[0:32] + macKey[32:64].
 + (NSMutableData *)deriveLegacyKeyFromPassphrase:(NSString *)passphrase salt:(NSData *)salt {
-    NSData *passphraseData = [passphrase dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *passphraseData = INKSecretBytes(passphrase, NO);
     NSMutableData *derivedKey = [NSMutableData dataWithLength:kLegacyDerivedKeyLength];
 
     CCStatus status = CCKeyDerivationPBKDF(
@@ -77,6 +79,7 @@ static const uint8_t kRecordMagic[4] = { 'I', 'N', 'K', 0x03 };
         derivedKey.mutableBytes, kLegacyDerivedKeyLength
     );
 
+    [self zeroData:passphraseData];
     if (status != kCCSuccess) return nil;
     return derivedKey;
 }
@@ -273,8 +276,8 @@ static const uint8_t kRecordMagic[4] = { 'I', 'N', 'K', 0x03 };
             [self zeroData:iv];
             return nil;
         }
-        encKey = [[legacyKey subdataWithRange:NSMakeRange(0, kKeyLength)] mutableCopy];
-        macKey = [[legacyKey subdataWithRange:NSMakeRange(kKeyLength, kKeyLength)] mutableCopy];
+        encKey = [NSMutableData dataWithBytes:legacyKey.bytes length:kKeyLength];
+        macKey = [NSMutableData dataWithBytes:(const uint8_t *)legacyKey.bytes + kKeyLength length:kKeyLength];
 
         NSMutableData *legacyHMAC = [NSMutableData dataWithLength:kHMACLength];
         CCHmac(kCCHmacAlgSHA256, macKey.bytes, kKeyLength,
@@ -367,12 +370,7 @@ static const uint8_t kRecordMagic[4] = { 'I', 'N', 'K', 0x03 };
 }
 
 + (void)zeroData:(NSMutableData *)data {
-    if (!data || data.length == 0) return;
-    // Use volatile pointer to prevent compiler from optimising away the zeroing
-    volatile uint8_t *p = (volatile uint8_t *)data.mutableBytes;
-    for (NSUInteger i = 0; i < data.length; i++) {
-        p[i] = 0;
-    }
+    INKZeroBytes(data.mutableBytes, data.length);
 }
 
 + (BOOL)constantTimeCompare:(NSData *)a with:(NSData *)b {

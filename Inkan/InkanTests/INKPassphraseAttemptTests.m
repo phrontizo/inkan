@@ -723,8 +723,8 @@ static NSString *const kStopped = @"INKStopped";
 }
 
 // A wipe deletes the device key, and the next counter gets a new one. Making
-// one here could put it in the place of that, and the new counter would look
-// tampered with: the next wallet would be erased.
+// one here could put it in the place of that, and nobody could read the new
+// counter: the next wallet would begin with an hour's delay.
 - (void)testLookingAtTheFileDuringAWipeMakesNoDeviceKey {
     INKBruteForceGuard *shown = [self guardAfter:8];
     NSData *file = [NSData dataWithContentsOfFile:[self.store guardPath]];

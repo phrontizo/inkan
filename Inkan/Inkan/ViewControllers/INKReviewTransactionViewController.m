@@ -7,8 +7,9 @@
 #import "../Crypto/INKWallet.h"
 
 static const CGFloat kMargin = 10.0;
-static const CGFloat kLineHeight = 16.0;     // of headings and notes
-static const CGFloat kAmountRowHeight = 21.0;
+static const CGFloat kDetailsMargin = 4.0;   // above and below the transaction
+static const CGFloat kLineHeight = 15.0;     // of headings and notes
+static const CGFloat kAmountRowHeight = 18.0;
 
 // Four digits of a payment ID or five characters of an address to a group, in
 // rows that come to the same width, 29 characters with the gaps.
@@ -18,6 +19,13 @@ static const NSUInteger kPaymentIdGroup = 4, kPaymentIdGroupsPerRow = 6;
 static const NSUInteger kShortPaymentIdLength = 16;
 static const NSUInteger kStandardAddressLength = 95;
 static NSString *const kStandardAddressPrefix = @"4";  // a subaddress starts with 8
+
+// The first one stays valid, whatever the hot wallet says about sending it. A dishonest
+// one can ask again with an amount that differs by next to nothing.
+static NSString *const kRepeatNote =
+    @"You have already signed this amount to this address. If that one was sent, this pays again.";
+static NSString *const kSameAddressNote =
+    @"You have already signed a payment of another amount to this address. Both can be sent.";
 
 static NSString *const kOutputsNeeded =
     @"Inkan needs the outputs again after every unlock. In Cake Wallet, open Settings, then Resync device, "
@@ -30,6 +38,7 @@ static NSString *const kOutputsNeeded =
 @property (nonatomic, strong) UILabel  *paymentIdHeading;
 @property (nonatomic, strong) UILabel  *paymentIdLabel;
 @property (nonatomic, strong) UILabel  *paymentIdNote;
+@property (nonatomic, strong) UILabel  *repeatNote;
 @property (nonatomic, strong) UILabel  *amountValueLabel;
 @property (nonatomic, strong) UILabel  *feeValueLabel;
 @property (nonatomic, strong) UILabel  *totalValueLabel;
@@ -42,6 +51,8 @@ static NSString *const kOutputsNeeded =
 /// and what the user was shown.
 @property (nonatomic, strong) NSDictionary *loadedTransaction;
 @property (nonatomic, assign) BOOL removed;
+/// Whether a payment like this one has been signed since the unlock.
+@property (nonatomic, assign) INKEarlierPayment earlierPayment;
 @end
 
 @implementation INKReviewTransactionViewController
@@ -78,7 +89,8 @@ static NSString *const kOutputsNeeded =
     self.messageLabel.numberOfLines = 0;
     self.messageLabel.textAlignment = NSTextAlignmentCenter;
 
-    self.detailsView = [[UIView alloc] initWithFrame:content];
+    self.detailsView = [[UIView alloc] initWithFrame:
+        CGRectMake(kMargin, kDetailsMargin, content.size.width, signY - kDetailsMargin * 2.0)];
     [self.view addSubview:self.detailsView];
     [self addDetailLabels];
 
@@ -129,6 +141,9 @@ static NSString *const kOutputsNeeded =
     self.paymentIdNote = [self labelWithFont:[UIFont systemFontOfSize:12.0] in:self.detailsView];
     self.paymentIdNote.numberOfLines = 0;
 
+    self.repeatNote = [self labelWithFont:[UIFont systemFontOfSize:12.0] in:self.detailsView];
+    self.repeatNote.numberOfLines = 0;
+
     NSArray *titles = @[@"Amount:", @"Fee:", @"Total:"];
     NSMutableArray *values = [NSMutableArray array];
     CGFloat y = size.height - kAmountRowHeight * titles.count;
@@ -151,6 +166,7 @@ static NSString *const kOutputsNeeded =
 
 /// Shows `message` instead of a transaction. Nothing can be signed.
 - (void)showMessage:(NSString *)message {
+    [INKScreenAwake stopReadingFor:self];
     [self setSigningAllowed:NO];
     self.detailsView.hidden = YES;
     self.messageLabel.hidden = NO;
@@ -161,6 +177,7 @@ static NSString *const kOutputsNeeded =
     @autoreleasepool {
         NSDictionary *info = [self.wallet parseUnsignedTransactionUR:self.urPayload];
         NSString *reason = info ? nil : self.wallet.lastSignError;
+        INKEarlierPayment earlier = [self.wallet earlierPaymentLike:info];
 
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.spinner stopAnimating];
@@ -168,6 +185,7 @@ static NSString *const kOutputsNeeded =
                 self.loadedTransaction = info;
                 [self discardTransaction];
             } else if (info) {
+                self.earlierPayment = earlier;
                 [self displayTransactionInfo:info];
             } else {
                 [self displayRefusal:reason];
@@ -183,6 +201,11 @@ static NSString *const kOutputsNeeded =
     self.loadedTransaction = nil;
 }
 
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [INKScreenAwake stopReadingFor:self];
+}
+
 /// Called with nil once this screen has left the navigation stack in whatever
 /// way: Back, Reject, or another screen taking over. Not called when a swipe
 /// back is abandoned, nor when the next screen is pushed on top.
@@ -190,6 +213,7 @@ static NSString *const kOutputsNeeded =
     [super didMoveToParentViewController:parent];
     if (parent) return;
     self.removed = YES;
+    [INKScreenAwake stopReadingFor:self];
     [self discardTransaction];
 }
 
@@ -227,7 +251,7 @@ static NSString *const kOutputsNeeded =
     NSString *address = info[@"recipientAddress"];
     self.addressLabel.text = [[self class] group:address by:kAddressGroup perRow:kAddressGroupsPerRow];
     self.addressLabel.accessibilityLabel = address;
-    CGFloat y = [self place:self.addressLabel at:kLineHeight] + 6.0;
+    CGFloat y = [self place:self.addressLabel at:kLineHeight] + 5.0;
 
     NSString *paymentId = info[@"paymentId"];
     self.paymentIdHeading.hidden = self.paymentIdLabel.hidden = self.paymentIdNote.hidden = !paymentId;
@@ -254,6 +278,17 @@ static NSString *const kOutputsNeeded =
         [self place:self.paymentIdNote at:y];
     }
 
+    // Just above the amount.
+    BOOL sameAmount = self.earlierPayment == INKEarlierPaymentOfSameAmount;
+    self.repeatNote.hidden = self.earlierPayment == INKEarlierPaymentNone;
+    self.repeatNote.text = sameAmount ? kRepeatNote : kSameAddressNote;
+    // dangerColor is too dark for small text
+    self.repeatNote.textColor = sameAmount ? [INKTheme invalidWordColor] : [INKTheme textColor];
+    [self place:self.repeatNote at:0];
+    CGRect note = self.repeatNote.frame;
+    note.origin.y = CGRectGetMinY(self.amountValueLabel.frame) - note.size.height;
+    self.repeatNote.frame = note;
+
     // Amount and fee come as piconero strings; use string-based decimal shifting
     // to avoid IEEE 754 rounding artifacts (Issue 398).
     NSString *amountPico = info[@"amount"] ?: @"0";
@@ -270,6 +305,9 @@ static NSString *const kOutputsNeeded =
     self.messageLabel.hidden = YES;
     self.detailsView.hidden = NO;
     [self setSigningAllowed:YES];
+    // If the phone locked while the user compares the address, the transaction and the
+    // outputs would have to be scanned again.
+    [INKScreenAwake startReadingFor:self];
 }
 
 #pragma mark - Actions
@@ -300,9 +338,12 @@ static NSString *const kOutputsNeeded =
                 return;
             }
             // The wallet has dropped the transaction, so it cannot be tried again here.
-            [self showMessage:[NSString stringWithFormat:
-                @"The transaction was not signed.\n\n%@\n\nTo try again, scan it again.",
-                reason ?: @"The wallet gave no reason."]];
+            NSString *message = [NSString stringWithFormat:@"The transaction was not signed.\n\n%@",
+                reason ?: @"The wallet gave no reason."];
+            if ([INKWallet scanningAgainMayHelpAfter:reason]) {
+                message = [message stringByAppendingString:@"\n\nTo try again, scan it again."];
+            }
+            [self showMessage:message];
             return;
         }
         INKBroadcastViewController *vc = [[INKBroadcastViewController alloc] init];

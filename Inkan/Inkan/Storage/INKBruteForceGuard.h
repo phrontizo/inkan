@@ -57,12 +57,21 @@ extern NSInteger const INKWipeThreshold;
 - (BOOL)keychainFails;
 
 - (NSInteger)failedAttemptCount;
+// How many were counted before a correct passphrase and have not been shown to the owner
+// yet: wrong ones, and attempts that were interrupted. In the file too, because an
+// unlock can end without a main screen that says it.
+- (NSInteger)attemptsNotShown;
+- (void)attemptsWereShown;
 // "3 attempts remaining before wipe", or nil before the seventh wrong one.
 - (NSString *)wipeWarning;
 // Why there is a delay although no wrong passphrase is counted; nil otherwise.
-// The counter file was there, but its key was gone from the Keychain. The count
-// starts from zero after an hour.
+// The counter file was there, but its key was gone from the Keychain, or did not
+// open it, or the file cannot be read. The count starts from zero after an hour,
+// unless the file can be read again before that.
 - (NSString *)lostCountWarning;
+// The delays go by the time since the phone was started, not by its clock, which
+// anybody who holds it can set. After a restart the last delay starts again, once, even
+// if it was over before: nobody can say how long the phone was off.
 - (NSTimeInterval)requiredDelaySeconds;
 - (NSTimeInterval)remainingDelaySeconds;
 - (BOOL)isDelayElapsed;

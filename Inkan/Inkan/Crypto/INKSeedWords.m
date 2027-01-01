@@ -2,6 +2,7 @@
 #import "INKSeedWords.h"
 #import "INKEnglishWords.h"
 #import "../Theme/INKTheme.h"
+#import "../Utilities/INKSecurityUtils.h"
 
 static const NSUInteger kWordCount = sizeof(kINKEnglishWords) / sizeof(kINKEnglishWords[0]);
 
@@ -28,6 +29,55 @@ static INKSeedWordMatch INKMatchSeedWord(NSString *text, NSRange range) {
         else high = middle;
     }
     return INKSeedWordNone;
+}
+
+/// Copies the words into `out`, which has room for all of `text`, with a space between
+/// them, and returns the number of characters. Reads the text where it is.
+static NSUInteger INKCopyWords(NSString *text, unichar *out) {
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSUInteger used = 0;
+    BOOL inWord = NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        BOOL space = [spaces characterIsMember:c];
+        if (!space) {
+            if (!inWord && used > 0) out[used++] = ' ';
+            out[used++] = c;
+        }
+        inWord = !space;
+    }
+    return used;
+}
+
+/// In one step, as a string that grows leaves its contents behind.
+static NSMutableString *INKStringOf(const unichar *characters, NSUInteger length) {
+    CFMutableStringRef string = CFStringCreateMutable(NULL, 0);
+    CFStringAppendCharacters(string, characters, (CFIndex)length);
+    return CFBridgingRelease(string);
+}
+
+NSArray *INKWordsOfSeed(NSString *text) {
+    NSMutableArray *words = [NSMutableArray array];
+    NSMutableData *buffer = [NSMutableData dataWithLength:text.length * sizeof(unichar)];
+    unichar *characters = buffer.mutableBytes;
+    NSUInteger used = INKCopyWords(text, characters);
+    for (NSUInteger start = 0, end; start < used; start = end + 1) {
+        for (end = start; end < used && characters[end] != ' '; end++) {}
+        [words addObject:INKStringOf(characters + start, end - start)];
+    }
+    INKZeroBytes(characters, buffer.length);
+    return words;
+}
+
+NSMutableString *INKSeedWithSingleSpaces(NSString *text, NSUInteger *count) {
+    NSMutableData *buffer = [NSMutableData dataWithLength:text.length * sizeof(unichar)];
+    unichar *characters = buffer.mutableBytes;
+    NSUInteger used = INKCopyWords(text, characters);
+    *count = used > 0;
+    for (NSUInteger i = 0; i < used; i++) *count += characters[i] == ' ';
+    NSMutableString *seed = INKStringOf(characters, used);
+    INKZeroBytes(characters, buffer.length);
+    return seed;
 }
 
 static void INKSetLook(NSTextStorage *text, NSRange range, UIColor *colour, BOOL underlined) {

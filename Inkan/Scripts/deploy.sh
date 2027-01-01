@@ -8,7 +8,8 @@
 #   - ldid installed: brew install ldid
 #   - iPhone connected via USB cable
 #
-# Default SSH password for jailbroken iOS: alpine
+# Default SSH password for jailbroken iOS, for root and for mobile: alpine.
+# Change both (README.md, "Passwords").
 #
 set -e
 
@@ -31,8 +32,9 @@ if ! command -v ldid &> /dev/null; then
     brew install ldid
 fi
 # The Keychain needs a group to keep the device key in, and finds the key only
-# under the same one. Another group would first cost the user an hour's delay,
-# and then the wallet, once the app is signed with this group again.
+# under the same one. Under another group it would refuse every passphrase for an
+# hour and lose the count of wrong ones, and once more when it is signed with this
+# group again. A version before 1.1 would then wipe the wallet.
 ldid -S"$SCRIPT_DIR/Inkan.entitlements" "$APP_DIR/Inkan"
 SIGNED_WITH="$(ldid -e "$APP_DIR/Inkan")"
 for KEY in application-identifier keychain-access-groups; do
@@ -77,7 +79,7 @@ SSH_OPTIONS=(
 # is complete. Nothing outside /Applications is named here: the wallet is in
 # another place and must stay.
 echo "--- Copying Inkan.app to device ---"
-echo "(Default password: alpine)"
+echo "(ssh asks for the password of root. After the jailbreak it is: alpine)"
 ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "rm -rf /Applications/.Inkan.new"
 # -O: the phone's old sftp-server refuses a destination that does not exist yet.
 scp -O -P 2222 "${SSH_OPTIONS[@]}" -r "$APP_DIR" root@localhost:/Applications/.Inkan.new
@@ -97,3 +99,6 @@ echo ""
 echo "=== Done ==="
 echo "Inkan should now appear on your home screen."
 echo "If it doesn't, try rebooting the device."
+echo ""
+echo "If root or mobile still has the password alpine, change both now, with passwd on the"
+echo "phone: README.md, \"Passwords\". When you need OpenSSH no more, remove it in Cydia."

@@ -4,11 +4,12 @@
 #import "../Theme/INKTheme.h"
 #import "../Utilities/INKScreenAwake.h"
 #import "../QR/INKAnimatedQRView.h"
-#import "../QR/INKURBridge.h"
 
 @interface INKBroadcastViewController ()
 @property (nonatomic, strong) INKAnimatedQRView *qrView;
 @property (nonatomic, strong) UILabel           *frameCounterLabel;
+/// That what is signed stays valid.
+@property (nonatomic, strong) UILabel           *noteLabel;
 @property (nonatomic, strong) NSTimer           *frameUpdateTimer;
 @end
 
@@ -42,7 +43,7 @@
     self.frameCounterLabel.font = [UIFont systemFontOfSize:12.0];
     self.frameCounterLabel.textColor = [INKTheme subtitleColor];
     self.frameCounterLabel.textAlignment = NSTextAlignmentCenter;
-    self.frameCounterLabel.frame = CGRectMake(0.0, CGRectGetMinY(doneBtn.frame) - 28.0, width, 20.0);
+    self.frameCounterLabel.frame = CGRectMake(0.0, CGRectGetMinY(doneBtn.frame) - 24.0, width, 18.0);
     [self.view addSubview:self.frameCounterLabel];
 
     // Instruction label at top
@@ -51,12 +52,21 @@
     instrLabel.font = [UIFont systemFontOfSize:14.0];
     instrLabel.textColor = [INKTheme subtitleColor];
     instrLabel.textAlignment = NSTextAlignmentCenter;
-    instrLabel.frame = CGRectMake(margin, 8.0, usableW, 20.0);
+    instrLabel.frame = CGRectMake(margin, 2.0, usableW, 18.0);
     [self.view addSubview:instrLabel];
 
-    // QR fills space between instruction and frame counter
-    CGFloat qrTop = CGRectGetMaxY(instrLabel.frame) + 12.0;
-    CGFloat qrBottom = CGRectGetMinY(self.frameCounterLabel.frame) - 8.0;
+    self.noteLabel = [[UILabel alloc] init];
+    self.noteLabel.text = @"It can still be sent later. If sending failed, check before you sign the same payment again.";
+    self.noteLabel.font = [UIFont systemFontOfSize:12.0];
+    self.noteLabel.textColor = [INKTheme textColor];
+    self.noteLabel.textAlignment = NSTextAlignmentCenter;
+    self.noteLabel.numberOfLines = 0;
+    self.noteLabel.frame = CGRectMake(8.0, CGRectGetMaxY(instrLabel.frame), width - 16.0, 32.0);
+    [self.view addSubview:self.noteLabel];
+
+    // QR fills space between the note and the frame counter
+    CGFloat qrTop = CGRectGetMaxY(self.noteLabel.frame) + 3.0;
+    CGFloat qrBottom = CGRectGetMinY(self.frameCounterLabel.frame) - 2.0;
     CGFloat qrSize = MIN(usableW, qrBottom - qrTop);
     self.qrView = [[INKAnimatedQRView alloc] initWithFrame:
         CGRectMake((width - qrSize) / 2.0, qrTop, qrSize, qrSize)];
@@ -77,6 +87,7 @@
     frames = [frames filteredArrayUsingPredicate:nonempty];
     if (frames.count == 0) {
         self.qrView.hidden = YES;
+        self.noteLabel.hidden = YES;
         self.frameCounterLabel.frame = CGRectInset(self.qrView.frame, 10.0, 0.0);
         self.frameCounterLabel.numberOfLines = 0;
         self.frameCounterLabel.font = [INKTheme bodyFont];

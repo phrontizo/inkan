@@ -67,6 +67,7 @@ if [ -z "$BUILT_LIB" ]; then
 fi
 
 OUT_LIB="$OUTPUT_DIR/libwallet2_api_c.dylib"
+check_version_text "$BUILT_LIB"
 install_simulator_library "$BUILT_LIB"
 write_build_info "$HOST_ABI" "$OUT_LIB" "$SIM_SDK"
 echo "Simulator library: $OUT_LIB"

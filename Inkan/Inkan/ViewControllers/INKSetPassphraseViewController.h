@@ -4,13 +4,15 @@
 
 @interface INKSetPassphraseViewController : UIViewController
 
-/// The mnemonic received from the previous screen.
-@property (nonatomic, copy) NSString *mnemonic;
+/// The mnemonic received from the previous screen. This screen takes over the seed
+/// and the keys, not copies of them, and overwrites them once the wallet is saved or
+/// the screen is left. The backup screen gets the seed of a new wallet.
+@property (nonatomic, strong) NSMutableString *mnemonic;
 
 /// Cached derived keys from wallet creation (avoids re-derivation on unlock).
 @property (nonatomic, copy) NSString *cachedAddress;
-@property (nonatomic, copy) NSString *cachedViewKey;
-@property (nonatomic, copy) NSString *cachedSpendKey;
+@property (nonatomic, strong) NSMutableString *cachedViewKey;
+@property (nonatomic, strong) NSMutableString *cachedSpendKey;
 
 /// The block a paired wallet starts scanning from; saved with the keys.
 @property (nonatomic, assign) uint64_t restoreHeight;

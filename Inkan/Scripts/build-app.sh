@@ -22,6 +22,11 @@ set -o pipefail
 # xcrun would take another toolchain's compiler from an inherited TOOLCHAINS
 unset TOOLCHAINS
 
+# Without this, the linker copies the times of the archive members it links into the
+# app's debug entries, and ar notes when it made an archive. Two builds of the same
+# sources would then differ.
+export ZERO_AR_DATE=1
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 INKAN_SRC="$REPO_ROOT/Inkan/Inkan"
@@ -68,13 +73,16 @@ CXX="xcrun clang++"
 TARGET="-target armv7-apple-ios7.0"
 SYSROOT="-isysroot $IOS_SDK"
 
-COMMON_FLAGS="$TARGET $SYSROOT -arch armv7 -miphoneos-version-min=7.0"
+# -fstack-protector-strong: a function with a buffer on the stack ends the app if
+# something has written past the end of the buffer.
+COMMON_FLAGS="$TARGET $SYSROOT -arch armv7 -miphoneos-version-min=7.0 -fstack-protector-strong"
 OBJC_FLAGS="$COMMON_FLAGS -fobjc-arc -fmodules -Werror"
 CXX_FLAGS="$COMMON_FLAGS -std=c++17 -stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY -DBOOST_MATH_DISABLE_THREADS -Dthread_local=static -D__thread=static"
 
 INCLUDES="-I$MONERO_INCLUDE -I$BCUR_SRC"
-# Add all source subdirectories for header search
-for dir in $(find "$INKAN_SRC" -type d); do
+# Add all source subdirectories for header search. Everything found is sorted, as find
+# gives the order of the folder, and another copy may have another.
+for dir in $(find "$INKAN_SRC" -type d | LC_ALL=C sort); do
     INCLUDES="$INCLUDES -I$dir"
 done
 
@@ -136,9 +144,8 @@ $CC $COMMON_FLAGS -fno-builtin -c "$INKAN_SRC/Crypto/atomic_shim.c" -o "$BUILD_D
 OBJ_FILES="$BUILD_DIR/obj/atomic_shim.o"
 
 # Step 1: Compile all Objective-C files
-# (INKURBridgeStub.m compiles to an empty object: it is simulator-only.)
 echo "--- Compiling Objective-C sources ---"
-for src in $(find "$INKAN_SRC" -name "*.m"); do
+for src in $(find "$INKAN_SRC" -name "*.m" | LC_ALL=C sort); do
     obj="$BUILD_DIR/obj/$(basename "$src" .m).o"
     echo "  CC $(basename $src)"
     $CC $OBJC_FLAGS $INCLUDES -c "$src" -o "$obj"
@@ -147,7 +154,7 @@ done
 
 # Step 2: Compile Objective-C++ files (INKURBridge.mm, against bc-ur)
 echo "--- Compiling Objective-C++ sources ---"
-for src in $(find "$INKAN_SRC" -name "*.mm"); do
+for src in $(find "$INKAN_SRC" -name "*.mm" | LC_ALL=C sort); do
     obj="$BUILD_DIR/obj/$(basename "$src" .mm).o"
     echo "  CXX $(basename $src)"
     $CXX $CXX_FLAGS $OBJC_FLAGS $INCLUDES -c "$src" -o "$obj"

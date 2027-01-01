@@ -1,0 +1,12 @@
+#!/bin/sh
+# dpkg runs this once the files are in place.
+#
+#   configure [OLD-VERSION]
+#   abort-upgrade, abort-remove, abort-deconfigure ...   the app stays as it was
+set -e
+
+if [ "$1" = configure ]; then
+    # As the user mobile, like deploy.sh
+    su -c uicache mobile ||
+        echo "The home screen could not be refreshed. If Inkan does not appear, restart the phone."
+fi

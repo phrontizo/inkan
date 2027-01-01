@@ -9,13 +9,25 @@
 #import "../Storage/INKWalletStore.h"
 #import "../Storage/INKBruteForceGuard.h"
 #import "../INKAppDelegate.h"
-#import <objc/runtime.h>
+#import "../Utilities/INKBackgroundTime.h"
+#import "../Utilities/INKSecurityUtils.h"
+#import "../Utilities/INKSeedOnScreen.h"
 
-// Associated object keys for passphrase change flow
-static const void *kPendingMnemonicKey   = &kPendingMnemonicKey;
-static const void *kPendingNewPassKey    = &kPendingNewPassKey;
-static const void *kPendingCachedKeysKey = &kPendingCachedKeysKey;
-static const void *kPendingOldPassKey    = &kPendingOldPassKey;
+/// What a change of passphrase needs from one question to the next.
+@interface INKPassphraseChange : NSObject
+@property (nonatomic, strong) NSMutableString *currentPassphrase, *chosenPassphrase, *mnemonic;
+@property (nonatomic, strong) NSDictionary *keys;
+@end
+
+@implementation INKPassphraseChange
+/// UIKit's copies of what was typed are out of reach.
+- (void)erase {
+    INKZeroString(self.currentPassphrase);
+    INKZeroString(self.chosenPassphrase);
+    INKZeroString(self.mnemonic);
+    [INKWalletStore eraseKeys:self.keys];
+}
+@end
 
 // Row indices
 typedef NS_ENUM(NSInteger, INKSettingsRow) {
@@ -32,8 +44,8 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
 @property (nonatomic, strong) INKWalletStore *walletStore;
 @property (nonatomic, strong) INKBruteForceGuard *guard;
 @property (nonatomic, assign) BOOL           wiping;
-/// YES while a new passphrase is being saved, from the pending data below.
-@property (nonatomic, assign) BOOL           saving;
+/// The change under way, until it is given up or handed to the thread that saves it.
+@property (nonatomic, strong) INKPassphraseChange *change;
 /// The alert that will send its answer here. iOS 7 does not clear the delegate
 /// of an alert when the delegate goes.
 @property (nonatomic, strong) UIAlertView   *openAlert;
@@ -74,16 +86,25 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
     // Not dismissed: this can run on another thread than the main one.
     _openAlert.delegate = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
-    [self clearPendingPassphraseData];
+    [_change erase];
 }
 
 /// The unlock screen replaces this one when the app comes back.
 - (void)didEnterBackground {
+    [self clearMnemonicDisplay];
     UIAlertView *alert = self.openAlert;
     self.openAlert = nil;
     alert.delegate = nil;
     [alert dismissWithClickedButtonIndex:alert.cancelButtonIndex animated:NO];
-    if (!self.saving) [self clearPendingPassphraseData];
+    [self dropChange]; // not one that is being saved
+}
+
+- (BOOL)isWorking {
+    return self.loadingOverlay != nil;
+}
+
+- (void)didTakeScreenshot {
+    if (self.mnemonicDisplayLabel) [INKSeedOnScreen warnAboutScreenshot];
 }
 
 /// Shows an alert whose answer comes to this screen.
@@ -92,12 +113,30 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
     [alert show];
 }
 
-/// Nil out all sensitive associated objects used during passphrase change.
-- (void)clearPendingPassphraseData {
-    objc_setAssociatedObject(self, kPendingMnemonicKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(self, kPendingNewPassKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(self, kPendingCachedKeysKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(self, kPendingOldPassKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+- (void)dropChange {
+    [self.change erase];
+    self.change = nil;
+}
+
+/// Whether to go on after a passphrase that was correct. The user may have left the app
+/// while it was being checked. The unlock screen will then replace this one, and nothing
+/// secret may be shown or kept. Nor if something only covers the app, such as
+/// Notification Centre: the phone may be about to lock. Then it says so.
+- (BOOL)appIsActiveOrSaysSo {
+    UIApplicationState state = [UIApplication sharedApplication].applicationState;
+    if (state == UIApplicationStateInactive) [self showError:@"Inkan was interrupted. Please try again."];
+    return state == UIApplicationStateActive;
+}
+
+/// Runs `selector` on a thread with a 4MB stack, for a key derivation. It gets an
+/// array of `object` and a block that must be called on the main thread once nothing
+/// secret is left of the work. Until then iOS is asked not to suspend the app.
+- (void)startThread:(SEL)selector with:(id)object message:(NSString *)message {
+    [self showLoadingOverlayWithMessage:message];
+    NSArray *params = @[object, [INKBackgroundTime beginIn:[UIApplication sharedApplication]]];
+    NSThread *t = [[NSThread alloc] initWithTarget:self selector:selector object:params];
+    t.stackSize = 4 * 1024 * 1024;
+    [t start];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -127,6 +166,14 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(didEnterBackground)
                                                  name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(didEnterBackground)
+                                                 name:INKAppWillLockNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(didTakeScreenshot)
+                                                 name:UIApplicationUserDidTakeScreenshotNotification
                                                object:nil];
 }
 
@@ -237,28 +284,8 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
     CGSize sz = [addrLabel sizeThatFits:CGSizeMake(width - margin * 2, CGFLOAT_MAX)];
     addrLabel.frame = CGRectMake(margin, y, width - margin * 2, sz.height);
     [vc.view addSubview:addrLabel];
-    y += sz.height + 12;
-
-    // Tap to copy
-    UILabel *hint = [[UILabel alloc] init];
-    hint.text = @"Tap address to copy";
-    hint.font = [UIFont systemFontOfSize:11];
-    hint.textColor = [INKTheme subtitleColor];
-    hint.textAlignment = NSTextAlignmentCenter;
-    hint.frame = CGRectMake(0, y, width, 16);
-    [vc.view addSubview:hint];
-
-    // Copy on tap (attach to label, not entire view)
-    addrLabel.userInteractionEnabled = YES;
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(copyAddress)];
-    [addrLabel addGestureRecognizer:tap];
 
     [self.navigationController pushViewController:vc animated:YES];
-}
-
-- (void)copyAddress {
-    [UIPasteboard generalPasteboard].string = self.walletAddress;
-    [INKAppDelegate setDidCopyToClipboard];
 }
 
 - (UIImage *)sharpQRForString:(NSString *)string size:(CGFloat)size {
@@ -340,14 +367,20 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
     [self ask:alert];
 }
 
-- (void)performWipe {
+/// If it fails, this screen stays, says so and returns NO.
+- (BOOL)performWipe {
+    if (![self.walletStore wipe]) {
+        UIAlertView *alert = [[UIAlertView alloc]
+            initWithTitle:@"Wallet Not Erased"
+                  message:INKWipeFailedMessage
+                 delegate:nil
+        cancelButtonTitle:@"OK"
+        otherButtonTitles:nil];
+        [alert show];
+        return NO;
+    }
     self.wiping = YES;
-    [self.walletStore wipe];
     [self.guard reset];
-    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:INKCakeConnectedKey];
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:INKLastSyncedTimestampKey];
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:INKBackupUnconfirmedKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
 
     // Defer nav stack replacement so we're not inside the alert callback.
     INKAppDelegate *appDelegate = (INKAppDelegate *)[[UIApplication sharedApplication] delegate];
@@ -356,6 +389,7 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
         INKWelcomeViewController *welcome = [[INKWelcomeViewController alloc] init];
         nav.viewControllers = @[welcome];
     });
+    return YES;
 }
 
 #pragma mark - UIAlertViewDelegate
@@ -368,12 +402,19 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
     // Guard: if VC is no longer in the nav stack (e.g. app foregrounded
     // and nav was replaced while alert was showing), clean up and bail.
     if (!self.navigationController || self.wiping) {
-        [self clearPendingPassphraseData];
+        [self dropChange];
         return;
     }
 
     NSString *cancelTitle = [alertView buttonTitleAtIndex:alertView.cancelButtonIndex];
     BOOL isCancelled = [[alertView buttonTitleAtIndex:buttonIndex] isEqualToString:cancelTitle];
+
+    // Nobody can have set an empty passphrase, so it is no guess to be counted.
+    if ((alertView.tag == 100 || alertView.tag == 200) && !isCancelled
+        && [[alertView textFieldAtIndex:0] text].length == 0) {
+        [self showError:@"Enter your passphrase."];
+        return;
+    }
 
     // View seed
     if (alertView.tag == 100) {
@@ -382,15 +423,9 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
             [self showDelay];
             return;
         }
-        NSString *passphrase = [[alertView textFieldAtIndex:0] text] ?: @"";
-
-        // Dispatch PBKDF2 to a background thread with 4MB stack (issue 529).
-        [self showLoadingOverlayWithMessage:@"Decrypting..."];
-        NSThread *t = [[NSThread alloc] initWithTarget:self
-                                              selector:@selector(performViewSeedWithPassphrase:)
-                                                object:passphrase];
-        t.stackSize = 4 * 1024 * 1024;
-        [t start];
+        [self startThread:@selector(performViewSeed:)
+                     with:[[[alertView textFieldAtIndex:0] text] mutableCopy]
+                  message:@"Decrypting..."];
         return;
     }
 
@@ -401,43 +436,33 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
             [self showDelay];
             return;
         }
-        NSString *oldPass = [[alertView textFieldAtIndex:0] text] ?: @"";
-
-        // Dispatch PBKDF2 to a background thread with 4MB stack (issue 529).
-        // UI resumes on main when done.
-        [self showLoadingOverlayWithMessage:@"Verifying..."];
-        NSThread *t = [[NSThread alloc] initWithTarget:self
-                                              selector:@selector(performChangePassVerifyWithOldPass:)
-                                                object:oldPass];
-        t.stackSize = 4 * 1024 * 1024;
-        [t start];
+        [self startThread:@selector(performChangePassVerify:)
+                     with:[[[alertView textFieldAtIndex:0] text] mutableCopy]
+                  message:@"Verifying..."];
         return;
     }
 
     // Change pass: step 2 — new passphrase
     if (alertView.tag == 201) {
+        if (!self.change) return;
         if (isCancelled) {
-            [self clearPendingPassphraseData];
+            [self dropChange];
             return;
         }
-        NSString *newPass = [[alertView textFieldAtIndex:0] text] ?: @"";
+        self.change.chosenPassphrase = [([[alertView textFieldAtIndex:0] text] ?: @"") mutableCopy];
+        NSString *newPass = self.change.chosenPassphrase, *problem = nil;
         if (newPass.length == 0) {
-            [self clearPendingPassphraseData];
-            [self showError:@"New passphrase cannot be empty."];
+            problem = @"New passphrase cannot be empty.";
+        } else if (newPass.length < 8) {
+            problem = @"New passphrase must be at least 8 characters.";
+        } else if ([newPass isEqualToString:self.change.currentPassphrase]) {
+            problem = @"New passphrase must be different from the current one.";
+        }
+        if (problem) {
+            [self dropChange];
+            [self showError:problem];
             return;
         }
-        if (newPass.length < 8) {
-            [self clearPendingPassphraseData];
-            [self showError:@"New passphrase must be at least 8 characters."];
-            return;
-        }
-        NSString *oldPass = objc_getAssociatedObject(self, kPendingOldPassKey);
-        if ([newPass isEqualToString:oldPass]) {
-            [self clearPendingPassphraseData];
-            [self showError:@"New passphrase must be different from the current one."];
-            return;
-        }
-        objc_setAssociatedObject(self, kPendingNewPassKey, newPass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
         UIAlertView *confirmAlert = [[UIAlertView alloc]
             initWithTitle:@"Confirm New Passphrase"
@@ -453,27 +478,21 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
 
     // Change pass: step 3 — confirm
     if (alertView.tag == 202) {
+        if (!self.change) return;
         if (isCancelled) {
-            [self clearPendingPassphraseData];
+            [self dropChange];
             return;
         }
-        NSString *confirm   = [[alertView textFieldAtIndex:0] text] ?: @"";
-        NSString *newPass   = objc_getAssociatedObject(self, kPendingNewPassKey);
-
-        if (![confirm isEqualToString:newPass]) {
-            [self clearPendingPassphraseData];
+        if (![[[alertView textFieldAtIndex:0] text] isEqualToString:self.change.chosenPassphrase]) {
+            [self dropChange];
             [self showError:@"Passphrases do not match."];
             return;
         }
 
-        // Dispatch PBKDF2 save to a background thread with 4MB stack (issue 529).
-        self.saving = YES;
-        [self showLoadingOverlayWithMessage:@"Saving..."];
-        NSThread *t = [[NSThread alloc] initWithTarget:self
-                                              selector:@selector(performChangePassSave)
-                                                object:nil];
-        t.stackSize = 4 * 1024 * 1024;
-        [t start];
+        // The change belongs to that thread now, whatever happens to this screen.
+        INKPassphraseChange *change = self.change;
+        self.change = nil;
+        [self startThread:@selector(performChangePassSave:) with:change message:@"Saving..."];
         return;
     }
 
@@ -490,20 +509,26 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
 
 /// Runs on a background NSThread with 4MB stack. Decrypts the mnemonic
 /// via PBKDF2, then dispatches the result back to the main thread.
-- (void)performViewSeedWithPassphrase:(NSString *)passphrase {
+- (void)performViewSeed:(NSArray *)params {
     @autoreleasepool {
-        NSString *mnemonic = nil;
+        NSMutableString *passphrase = params[0];
+        void (^giveTimeBack)(void) = params[1];
+        NSMutableString *mnemonic = nil;
         INKPassphraseVerdict verdict = [self.walletStore checkPassphrase:passphrase
                                                                countedBy:self.guard
                                                                 mnemonic:&mnemonic
                                                                     keys:NULL
                                                           keysUnreadable:NULL];
+        INKZeroString(passphrase);
 
         dispatch_async(dispatch_get_main_queue(), ^{
             // Keeps self on purpose: see acceptVerdict:.
             [self hideLoadingOverlay];
-            if (![self acceptVerdict:verdict wrongMessage:@"Incorrect passphrase"]) return;
-            [self showReadOnlyMnemonic:mnemonic];
+            if ([self acceptVerdict:verdict wrongMessage:@"Incorrect passphrase"] && [self appIsActiveOrSaysSo]) {
+                [self showReadOnlyMnemonic:mnemonic];
+            }
+            INKZeroString(mnemonic);
+            giveTimeBack();
         });
     }
 }
@@ -519,7 +544,7 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
     } else if (verdict != INKPassphraseWrong) {
         [self showError:[INKWalletStore warningForVerdict:verdict]];
     } else if ([self.guard shouldWipe]) {
-        [self performWipe];
+        if (![self performWipe]) return NO;
         UIAlertView *alert = [[UIAlertView alloc]
             initWithTitle:@"Wallet Wiped"
                   message:@"Too many failed attempts. The wallet has been erased."
@@ -545,9 +570,11 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
 /// Runs on a background NSThread with 4MB stack. Verifies the old passphrase
 /// by loading the mnemonic and cached keys (one PBKDF2 call), then prompts
 /// for the new passphrase on the main thread.
-- (void)performChangePassVerifyWithOldPass:(NSString *)oldPass {
+- (void)performChangePassVerify:(NSArray *)params {
     @autoreleasepool {
-        NSString *mnemonic = nil;
+        NSMutableString *oldPass = params[0];
+        void (^giveTimeBack)(void) = params[1];
+        NSMutableString *mnemonic = nil;
         NSDictionary *cachedKeys = nil;
         BOOL keysUnreadable = NO;
         INKPassphraseVerdict verdict = [self.walletStore checkPassphrase:oldPass
@@ -559,76 +586,73 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
         dispatch_async(dispatch_get_main_queue(), ^{
             // Keeps self on purpose: see acceptVerdict:.
             [self hideLoadingOverlay];
-            if (![self acceptVerdict:verdict wrongMessage:@"Incorrect current passphrase"]) return;
-            // The user has left the app. The unlock screen will replace this one,
-            // and nothing may be left of the change.
-            if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
-                [self clearPendingPassphraseData];
-                return;
-            }
-            if (keysUnreadable) {
+            INKPassphraseChange *change = [[INKPassphraseChange alloc] init];
+            change.currentPassphrase = oldPass;
+            change.mnemonic = mnemonic;
+            change.keys = cachedKeys;
+            BOOL goesOn = [self acceptVerdict:verdict wrongMessage:@"Incorrect current passphrase"]
+                && [self appIsActiveOrSaysSo];
+            if (goesOn && keysUnreadable) {
                 // Saving would replace the key record, which may well be good,
                 // with none, and the restore height would be lost.
                 [self showError:[INKWalletStore warningForVerdict:INKPassphraseNotChecked]];
-                return;
+                goesOn = NO;
             }
-
-            // Store mnemonic and cached keys temporarily via associated objects.
-            objc_setAssociatedObject(self, kPendingMnemonicKey, mnemonic, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(self, kPendingOldPassKey, oldPass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(self, kPendingCachedKeysKey, cachedKeys, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-            UIAlertView *newPassAlert = [[UIAlertView alloc]
-                initWithTitle:@"New Passphrase"
-                      message:@"Enter your new passphrase."
-                     delegate:self
-            cancelButtonTitle:@"Cancel"
-            otherButtonTitles:@"Next", nil];
-            newPassAlert.alertViewStyle = UIAlertViewStyleSecureTextInput;
-            newPassAlert.tag = 201;
-            [self ask:newPassAlert];
+            if (goesOn) {
+                self.change = change;
+                [self askForTheNewPassphrase];
+            } else {
+                [change erase];
+            }
+            giveTimeBack();
         });
     }
+}
+
+- (void)askForTheNewPassphrase {
+    UIAlertView *newPassAlert = [[UIAlertView alloc]
+        initWithTitle:@"New Passphrase"
+              message:@"Enter your new passphrase."
+             delegate:self
+    cancelButtonTitle:@"Cancel"
+    otherButtonTitles:@"Next", nil];
+    newPassAlert.alertViewStyle = UIAlertViewStyleSecureTextInput;
+    newPassAlert.tag = 201;
+    [self ask:newPassAlert];
 }
 
 /// Runs on a background NSThread with 4MB stack. Re-encrypts the mnemonic
 /// and cached keys with the new passphrase (PBKDF2 in saveMnemonic:...),
 /// then shows a success/failure alert on the main thread.
-- (void)performChangePassSave {
+- (void)performChangePassSave:(NSArray *)params {
     @autoreleasepool {
-        NSString *newPass       = objc_getAssociatedObject(self, kPendingNewPassKey);
-        NSString *mnemonic      = objc_getAssociatedObject(self, kPendingMnemonicKey);
-        NSDictionary *cachedKeys = objc_getAssociatedObject(self, kPendingCachedKeysKey);
-
-        BOOL saved = [self.walletStore saveMnemonic:mnemonic
-                                            address:cachedKeys[@"address"]
-                                            viewKey:cachedKeys[@"viewKey"]
-                                           spendKey:cachedKeys[@"spendKey"]
-                                      restoreHeight:[cachedKeys[INKRestoreHeightKey] unsignedLongLongValue]
-                                     withPassphrase:newPass];
+        INKPassphraseChange *change = params[0];
+        void (^giveTimeBack)(void) = params[1];
+        BOOL saved = [self.walletStore saveMnemonic:change.mnemonic
+                                            address:change.keys[@"address"]
+                                            viewKey:change.keys[@"viewKey"]
+                                           spendKey:change.keys[@"spendKey"]
+                                      restoreHeight:[change.keys[INKRestoreHeightKey] unsignedLongLongValue]
+                                     withPassphrase:change.chosenPassphrase];
+        [change erase];
 
         dispatch_async(dispatch_get_main_queue(), ^{
             // Keeps self on purpose: the unlock screen may have replaced this
             // one, and the user must still learn which passphrase is in force.
             [self hideLoadingOverlay];
-            self.saving = NO;
-
-            // Clear sensitive data from associated objects immediately
-            [self clearPendingPassphraseData];
-
-            if (!saved) {
+            if (saved) {
+                UIAlertView *successAlert = [[UIAlertView alloc]
+                    initWithTitle:@"Passphrase Changed"
+                          message:@"Your passphrase has been updated."
+                         delegate:nil
+                cancelButtonTitle:@"OK"
+                otherButtonTitles:nil];
+                [successAlert show];
+            } else {
                 [self showError:@"Your passphrase has not been changed. The current passphrase still "
                                 @"opens the wallet. Check free space, then try again."];
-                return;
             }
-
-            UIAlertView *successAlert = [[UIAlertView alloc]
-                initWithTitle:@"Passphrase Changed"
-                      message:@"Your passphrase has been updated."
-                     delegate:nil
-            cancelButtonTitle:@"OK"
-            otherButtonTitles:nil];
-            [successAlert show];
+            giveTimeBack();
         });
     }
 }
@@ -699,11 +723,12 @@ typedef NS_ENUM(NSInteger, INKSettingsRow) {
     label.text = @"Hidden after 60 seconds. Go back and open it again.";
 }
 
-/// Clear the mnemonic label text and invalidate the auto-clear timer.
-/// Called by: (a) the 60-second timer, (b) viewDidAppear (user navigated back).
+/// Clear the mnemonic label and invalidate the auto-clear timer.
+/// Called by the 60-second timer, by viewDidAppear (the user went back) and when the
+/// app goes to the background.
 - (void)clearMnemonicDisplay {
     [INKScreenAwake stopFor:self];
-    self.mnemonicDisplayLabel.text = @"";
+    [INKSeedOnScreen eraseLabel:self.mnemonicDisplayLabel];
     self.mnemonicDisplayLabel = nil;
     [self.mnemonicClearTimer invalidate];
     self.mnemonicClearTimer = nil;

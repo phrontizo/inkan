@@ -1,0 +1,297 @@
+# Builds Inkan twice from nothing, compares the two, and drafts a release.
+#
+# Started by a tag vX.Y, or by hand on main, which does everything but the release.
+# It needs settings on GitHub that no file here can make. CLAUDE.md lists them under
+# "The release workflow". Inkan/Scripts/test_build_scripts.py (WorkflowTests) checks the rules
+# below. Change those tests only if a rule is meant to change.
+#
+# - Nothing is restored from an earlier run. SimplyBS does not check what it finds.
+# - The jobs that build have a token that can only read. The key for Apple's linker
+#   and SDK goes to one step, before any code from elsewhere runs in that job.
+# - Only the last job can write. It compiles nothing and runs nothing of the libraries.
+#   It waits for the owner's approval only if the environment "release" has a
+#   required reviewer on GitHub.
+# - Everything fetched is named by its hash.
+# - Artifacts can be read by others: no linker, no SDK, nothing to install.
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      new_hashes:
+        description: The libraries were meant to change. Propose new hashes instead of comparing with those in the repository.
+        type: boolean
+        default: false
+
+permissions: {}
+
+# Named, because GitHub then also sets pipefail
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check what started this
+        run: |
+          case "$GITHUB_EVENT_NAME $GITHUB_REF" in
+              "push refs/tags/"*) python3 Inkan/Scripts/release-checks.py tag "$GITHUB_REF_NAME" ;;
+              "workflow_dispatch refs/heads/main") echo "Started by hand: no release" ;;
+              *) echo "::error::Only a version's tag may start this, or somebody by hand on main"; exit 1 ;;
+          esac
+
+  # The two builds are two jobs with one definition: "&build" names it here, and
+  # "*build" below repeats it. Not two copies in a matrix: those share their
+  # outputs, so code in one could also set the hash that the other reports.
+  # Neither stops the other. A job that is never given a machine can be run again
+  # on its own.
+  build-1: &build
+    needs: check
+    runs-on: xcode-27
+    # A build from nothing takes 90 to 160 minutes. GitHub ends a job after 360.
+    timeout-minutes: 355
+    environment: toolchain
+    permissions:
+      contents: read
+    outputs:
+      hash: ${{ steps.app.outputs.hash }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      TOOLCHAIN_SHA256: a08a7dd6fdf369c046e2a823a3150d672a7fe531a694c55d665fcb3f804dc87b
+      # From https://go.dev/dl/. Go only runs SimplyBS and compiles nothing in the app.
+      GO_VERSION: 1.27.5
+      GO_SHA256: fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0
+      # Never fetch another Go
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      # From a private repository, because the files are Apple's. Not with actions/checkout:
+      # an action's clean-up runs after the build and is given the key again.
+      - name: Get Apple's linker and SDK
+        env:
+          TOOLCHAIN_KEY: ${{ secrets.INKAN_TOOLCHAIN_KEY }}
+        run: |
+          KEY="$RUNNER_TEMP/toolchain-key"
+          trap 'rm -rf "$KEY"' EXIT
+          (umask 077 && mkdir "$KEY" && printf '%s\n' "$TOOLCHAIN_KEY" > "$KEY/id")
+          # GitHub's key, from https://api.github.com/meta
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$KEY/hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i '$KEY/id' -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile='$KEY/hosts' -o GlobalKnownHostsFile=/dev/null"
+          git clone -q --depth 1 ssh://git@github.com/phrontizo/inkan-toolchain.git "$RUNNER_TEMP/toolchain-archive"
+      - name: Unpack Apple's linker and SDK
+        run: |
+          echo "$TOOLCHAIN_SHA256  $RUNNER_TEMP/toolchain-archive/inkan-toolchain.tar.xz" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/tools"
+          tar -xf "$RUNNER_TEMP/toolchain-archive/inkan-toolchain.tar.xz" -C "$RUNNER_TEMP/tools"
+          rm -rf "$RUNNER_TEMP/toolchain-archive"
+          T="$RUNNER_TEMP/tools/inkan-toolchain"
+          echo "IOS_SDK=$T/iPhoneOS15.5.sdk" >> "$GITHUB_ENV"
+          echo "INK_LD=$T/ld64-764/bin/ld" >> "$GITHUB_ENV"
+      - name: Get Go
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/go.tar.gz" "https://go.dev/dl/go$GO_VERSION.darwin-arm64.tar.gz"
+          echo "$GO_SHA256  $RUNNER_TEMP/go.tar.gz" | shasum -a 256 -c
+          mkdir -p "$RUNNER_TEMP/tools"
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools/go/bin" >> "$GITHUB_PATH"
+      - name: Try the tools
+        run: |
+          go version
+          xcodebuild -version
+          "$INK_LD" -v
+          df -h /
+          echo 'int main(void){return 0;}' > "$RUNNER_TEMP/t.c"
+          xcrun clang -target armv7-apple-ios7.0 -isysroot "$IOS_SDK" "-fuse-ld=$INK_LD" "$RUNNER_TEMP/t.c" -o "$RUNNER_TEMP/t"
+          file "$RUNNER_TEMP/t"
+      - name: Build the libraries
+        timeout-minutes: 325
+        run: |
+          # apply_patches.sh commits monero_c's patches, for which git wants a name
+          git config --global user.name build
+          git config --global user.email build@localhost
+          ./Inkan/Scripts/build-monero-c.sh
+      - name: Build the app
+        id: app
+        env:
+          NEW_HASHES: ${{ inputs.new_hashes }}
+        run: |
+          OUT="$RUNNER_TEMP/for-comparison"
+          mkdir -p "$OUT"
+          ./Inkan/Scripts/archive-manifest.sh write
+          cp Inkan/Libraries/archives.sha256 "$OUT/"
+          cat "$OUT/archives.sha256"
+          if [ -f Inkan/Libraries/archives-on-github.sha256 ] && [ "$NEW_HASHES" != true ]; then
+              # build-app.sh then links only libraries with the hashes in the
+              # repository. Those just written would prove nothing.
+              cp Inkan/Libraries/archives-on-github.sha256 Inkan/Libraries/archives.sha256
+              ./Inkan/Scripts/archive-manifest.sh verify || {
+                  echo "::error::The libraries are not those in archives-on-github.sha256. If they were meant to change, start this workflow by hand with new_hashes."
+                  exit 1
+              }
+          fi
+          ./Inkan/Scripts/build-app.sh
+          cp -R Inkan/build/Inkan.app "$OUT/"
+          cp Inkan/Libraries/build/lib/libmonero_wallet2_api_c.build-info.txt "$OUT/build-info.txt"
+          # For whoever looks into a difference. Nothing compares it.
+          { echo "image ${ImageOS:-} ${ImageVersion:-}"; sw_vers; go version; python3 -V; git --version; } > "$OUT/runner.txt"
+          cat "$OUT/build-info.txt" "$OUT/runner.txt"
+          # The other build could replace the artifact, but not this output: it is another job.
+          HASH=$(python3 Inkan/Scripts/release-checks.py hash "$OUT")
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # github.job is build-1 or build-2
+          name: not-for-installing-unsigned-${{ github.job }}
+          path: ${{ runner.temp }}/for-comparison
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  build-2: *build
+
+  compare:
+    name: Compare the two builds
+    needs: [build-1, build-2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      hashes: ${{ steps.compare.outputs.hashes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: not-for-installing-unsigned-build-1
+          path: ${{ runner.temp }}/build-1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: not-for-installing-unsigned-build-2
+          path: ${{ runner.temp }}/build-2
+      - name: Compare the two builds
+        id: compare
+        env:
+          NEW_HASHES: ${{ inputs.new_hashes }}
+          HASH_1: ${{ needs.build-1.outputs.hash }}
+          HASH_2: ${{ needs.build-2.outputs.hash }}
+        run: |
+          OPTIONS=()
+          if [ "$GITHUB_EVENT_NAME" = push ]; then OPTIONS+=(--release); fi
+          if [ "$NEW_HASHES" = true ]; then OPTIONS+=(--new-hashes); fi
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python3 Inkan/Scripts/release-checks.py compare "$RUNNER_TEMP/build-1" "$HASH_1" "$RUNNER_TEMP/build-2" "$HASH_2" \
+              "$RUNNER_TEMP/compared" ${OPTIONS[@]+"${OPTIONS[@]}"} 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "hashes=$(shasum -a 256 "$RUNNER_TEMP/compared/unsigned.sha256" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: not-for-installing-hashes
+          path: ${{ runner.temp }}/compared
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  release:
+    name: Draft the release
+    needs: compare
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: macos-26
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      # From https://github.com/ProcursusTeam/ldid/releases. After a change, check on
+      # the phone that the Keychain works (CLAUDE.md, "Entitlements").
+      LDID_VERSION: v2.1.5-procursus8
+      LDID_SHA256: 99b8c3052c188184e259b9c512f8ceb7c40ca89e44c99bb96b38c4bd635ff4df
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: not-for-installing-unsigned-build-1
+          path: ${{ runner.temp }}/build-1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: not-for-installing-hashes
+          path: ${{ runner.temp }}/compared
+      - name: Take the app that was compared
+        env:
+          HASHES: ${{ needs.compare.outputs.hashes }}
+        run: |
+          python3 Inkan/Scripts/release-checks.py take "$RUNNER_TEMP/build-1" "$RUNNER_TEMP/compared/unsigned.sha256" "$HASHES"
+      - name: Get ldid
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/bin/ldid" "https://github.com/ProcursusTeam/ldid/releases/download/$LDID_VERSION/ldid_macosx_arm64"
+          echo "$LDID_SHA256  $RUNNER_TEMP/bin/ldid" | shasum -a 256 -c
+          chmod 755 "$RUNNER_TEMP/bin/ldid"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Sign the app and make the package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          OUT="$RUNNER_TEMP/release"
+          PACKAGE="com.phrontizo.inkan_${VERSION}_iphoneos-arm.deb"
+          python3 Inkan/Scripts/check_device_binary.py "$RUNNER_TEMP/build-1/Inkan.app/Inkan"
+          # make-deb.py signs with Inkan.entitlements and checks the result. It warns of
+          # paths in the home folder. The app has some, but on GitHub's Macs they name
+          # nobody, so it gets a folder that was not there during the build.
+          mkdir "$RUNNER_TEMP/empty-home"
+          HOME="$RUNNER_TEMP/empty-home" python3 Inkan/Scripts/make-deb.py --app "$RUNNER_TEMP/build-1/Inkan.app" --output "$OUT"
+          (cd "$OUT" && shasum -a 256 -c "$PACKAGE.sha256")
+          # The signed program, as the phone will get it
+          tar -xOf "$OUT/$PACKAGE" data.tar.gz | tar -xzOf - ./Applications/Inkan.app/Inkan > "$RUNNER_TEMP/Inkan-signed"
+          python3 Inkan/Scripts/check_device_binary.py "$RUNNER_TEMP/Inkan-signed"
+          cp "$RUNNER_TEMP/compared/unsigned.sha256" "$OUT/inkan_${VERSION}_unsigned.sha256"
+          cp "$RUNNER_TEMP/build-1/build-info.txt" "$OUT/inkan_${VERSION}_build-info.txt"
+          (cd "$OUT" && shasum -a 256 ./*)
+      - name: Attest where the files come from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/*
+      - name: Make the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PACKAGE="com.phrontizo.inkan_${VERSION}_iphoneos-arm.deb"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/view.txt" 2>&1; then
+              echo "::error::There is already a release or a draft for $GITHUB_REF_NAME. Delete the draft first."
+              exit 1
+          fi
+          cat > "$RUNNER_TEMP/notes.md" << EOF_NOTES
+          Inkan $VERSION for a jailbroken iPhone 4 with iOS 7.1.2.
+
+          Have the 25 words of your wallet on paper before you install it. Never install an older version over a wallet that a newer one has saved. README.md says how to install the package.
+
+          Check first that the package was made from this repository:
+
+              gh attestation verify $PACKAGE --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref $GITHUB_REF
+
+          \`inkan_${VERSION}_unsigned.sha256\` holds the hashes of the app before it was signed and of the libraries in it, for whoever builds Inkan again and compares.
+          EOF_NOTES
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --repo "$GITHUB_REPOSITORY" --title "Inkan $VERSION" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/release"/*

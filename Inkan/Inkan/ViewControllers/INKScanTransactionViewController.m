@@ -8,7 +8,6 @@
 #import "../Utilities/INKScreenAwake.h"
 #import "../QR/INKQRScannerController.h"
 #import "../QR/INKAnimatedQRView.h"
-#import "../QR/INKURBridge.h"
 #import "../Crypto/INKWallet.h"
 #import "../Storage/INKWalletStore.h"
 #import <QuartzCore/QuartzCore.h>
@@ -42,6 +41,8 @@ typedef NS_ENUM(NSInteger, INKSignState) {
 // State
 @property (nonatomic, assign) INKSignState            currentState;
 @property (nonatomic, assign) CGFloat                 usableH;
+/// The instruction has given way to INKTooManyPartsMessage.
+@property (nonatomic, assign) BOOL                    tooManyParts;
 @end
 
 @implementation INKScanTransactionViewController
@@ -233,6 +234,7 @@ typedef NS_ENUM(NSInteger, INKSignState) {
 }
 
 - (void)showInstructionForState:(INKSignState)state {
+    self.tooManyParts = NO;
     CGFloat margin = 20.0, width = self.view.bounds.size.width - margin * 2.0;
     // Above the ring around the targeting frame
     CGRect aboveFrame = CGRectMake(margin, 6.0, width, CGRectGetMinY(self.targetingFrame.frame) - 20.0);
@@ -326,8 +328,18 @@ typedef NS_ENUM(NSInteger, INKSignState) {
     });
 }
 
+- (void)scannerDidRefuseTooManyParts {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.currentState != INKSignStateScanAny && self.currentState != INKSignStateScanTX) return;
+        self.tooManyParts = YES;
+        self.instructionLabel.text = INKTooManyPartsMessage;
+        self.instructionLabel.textColor = [INKTheme accentColor];
+    });
+}
+
 - (void)scannerDidUpdateProgress:(float)progress {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.tooManyParts) [self showInstructionForState:self.currentState];
         self.progressRing.strokeEnd = progress;
         self.progressLabel.text = [NSString stringWithFormat:@"%d%%", (int)(progress * 100)];
     });

@@ -3,9 +3,11 @@
 <plist version="1.0">
 <dict>
 	<!-- The Keychain keeps the device key under this group. Never change it: the
-	     app would not find the key and make a new one. Signed with this group
-	     again, it would find the old key, take the new counter for tampered
-	     with, and wipe the wallet. -->
+	     app would not find the key, make a new one, lose the count of wrong
+	     passphrases and refuse every passphrase for an hour. Signed with this
+	     group again, it would find the old key, which does not open the new
+	     counter, and do the same once more. A version before 1.1 would then
+	     wipe the wallet. -->
 	<key>application-identifier</key>
 	<string>com.phrontizo.inkan</string>
 	<key>keychain-access-groups</key>

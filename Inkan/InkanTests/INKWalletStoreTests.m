@@ -560,7 +560,7 @@ static NSData *swizzled_decryptData(id self, SEL _cmd, NSData *record, INKRecord
 - (void)testCheckingAPassphraseTellsAWrongOneFromAWalletFileThatIsUnreadableOrDamaged {
     NSString *path = [self.testDirectory stringByAppendingPathComponent:@"wallet.enc"];
     INKPassphraseVerdict (^check)(NSString *) = ^(NSString *passphrase) {
-        NSString *mnemonic = nil;
+        NSMutableString *mnemonic = nil;
         INKPassphraseVerdict verdict = [self.store checkPassphrase:passphrase countedBy:self.guard mnemonic:&mnemonic
                                                               keys:NULL keysUnreadable:NULL];
         XCTAssertEqualObjects(mnemonic, verdict == INKPassphraseCorrect ? @"seed words" : nil);
@@ -667,7 +667,7 @@ static NSData *swizzled_decryptData(id self, SEL _cmd, NSData *record, INKRecord
 
 - (void)testAWalletOfTheOlderFormatOpens {
     [self setWallet:INKDataFromHex(kINKOldWalletFile) keys:INKDataFromHex(kINKOldKeysFile)];
-    NSString *seed = nil;
+    NSMutableString *seed = nil;
     NSDictionary *keys = nil;
     XCTAssertEqual([self.store checkPassphrase:kINKFilePassphrase countedBy:self.guard mnemonic:&seed keys:&keys
                                 keysUnreadable:NULL], INKPassphraseCorrect);
@@ -811,6 +811,113 @@ static NSData *swizzled_decryptData(id self, SEL _cmd, NSData *record, INKRecord
         XCTAssertEqual([self check:@"pass" keys:&keys], INKPassphraseCorrect, @"%@", what);
         XCTAssertNil(keys, @"%@", what);
     }];
+}
+
+#pragma mark - The build that is installed
+
+/// The files that a build in use wrote. The guard gets that build's device key, and
+/// making another would fail the test. Neither touches the Keychain.
+- (NSString *)directoryOfTheInstalledBuild {
+    NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [@"test_installed_" stringByAppendingString:[[NSUUID UUID] UUIDString]]];
+    NSFileManager *files = [NSFileManager defaultManager];
+    XCTAssertTrue([files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSDictionary *contents = @{ @"wallet.enc": kINKInstalledWalletFile, @"keys.enc": kINKInstalledKeysFile,
+                                @".ink_s0": kINKInstalledCounterFile };
+    for (NSString *name in contents) {
+        XCTAssertTrue([INKDataFromHex(contents[name]) writeToFile:[directory stringByAppendingPathComponent:name] atomically:YES]);
+    }
+    Method load = class_getInstanceMethod([INKBruteForceGuard class], NSSelectorFromString(@"loadDeviceKeyFromKeychain:"));
+    Method add = class_getInstanceMethod([INKBruteForceGuard class], NSSelectorFromString(@"addDeviceKeyToKeychain:"));
+    IMP oldLoad = method_setImplementation(load, imp_implementationWithBlock(
+        ^OSStatus(id __unused me, NSString *__autoreleasing *key) { *key = kINKInstalledDeviceKey; return errSecSuccess; }));
+    IMP oldAdd = method_setImplementation(add, imp_implementationWithBlock(^OSStatus(id __unused me, NSString *__unused key) {
+        XCTFail(@"The key is there already");
+        return errSecDuplicateItem;
+    }));
+    [self addTeardownBlock:^{
+        method_setImplementation(load, oldLoad);
+        method_setImplementation(add, oldAdd);
+        [files removeItemAtPath:directory error:nil];
+    }];
+    return directory;
+}
+
+- (void)testAWalletOfTheInstalledBuildOpensAndKeepsItsCount {
+    NSString *directory = [self directoryOfTheInstalledBuild];
+    INKWalletStore *store = [[INKWalletStore alloc] initWithDirectory:directory];
+    XCTAssertTrue([store walletExists]);
+    XCTAssertFalse([store needsSavingAgain]);
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:[store guardPath]];
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)3);
+    XCTAssertFalse([guard shouldWipe]);
+    XCTAssertTrue([guard isDelayElapsed]);
+    XCTAssertNil([guard lostCountWarning]);
+    NSString *counter = [directory stringByAppendingPathComponent:@".ink_s0"];
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:counter], INKDataFromHex(kINKInstalledCounterFile),
+        @"Starting the app changes nothing");
+
+    // One more wrong one is the fourth, and stays that for the next start.
+    XCTAssertEqual([store checkPassphrase:@"not the passphrase" countedBy:guard mnemonic:NULL keys:NULL keysUnreadable:NULL],
+                   INKPassphraseWrong);
+    XCTAssertFalse([guard shouldWipe]);
+    guard = [[INKBruteForceGuard alloc] initWithStoragePath:[store guardPath]];
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)4);
+    [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:1000]];
+
+    NSMutableString *seed = nil;
+    NSDictionary *keys = nil;
+    BOOL unreadable = YES;
+    XCTAssertEqual([store checkPassphrase:kINKFilePassphrase countedBy:guard mnemonic:&seed keys:&keys keysUnreadable:&unreadable],
+                   INKPassphraseCorrect);
+    XCTAssertEqualObjects(seed, kINKFileSeed);
+    XCTAssertEqualObjects(keys[@"address"], kINKFileAddress);
+    XCTAssertEqualObjects(keys[@"viewKey"], kINKFileViewKey);
+    XCTAssertEqualObjects(keys[@"spendKey"], kINKFileSpendKey);
+    XCTAssertEqualObjects(keys[INKRestoreHeightKey], @3123456);
+    XCTAssertFalse(unreadable);
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:[store guardPath]] failedAttemptCount], (NSInteger)0);
+    for (NSString *name in @[@"wallet.enc", @"keys.enc"]) {
+        NSString *hex = [name isEqualToString:@"wallet.enc"] ? kINKInstalledWalletFile : kINKInstalledKeysFile;
+        XCTAssertEqualObjects([NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:name]], INKDataFromHex(hex));
+    }
+}
+
+// Each trouble that this version treats differently from the one that wrote the files.
+- (void)testAWalletOfTheInstalledBuildSurvivesTroubleWithItsCounter {
+    __block NSTimeInterval uptime = 5000;
+    Method method = class_getClassMethod([INKBruteForceGuard class], NSSelectorFromString(@"uptime"));
+    IMP original = method_setImplementation(method, imp_implementationWithBlock(^NSTimeInterval(id cls) { (void)cls; return uptime; }));
+    [self addTeardownBlock:^{ method_setImplementation(method, original); }];
+    for (NSString *trouble in @[@"unreadable for a while", @"unreadable for good", @"damaged"]) {
+        uptime = 5000;
+        NSString *directory = [self directoryOfTheInstalledBuild];
+        NSString *counter = [directory stringByAppendingPathComponent:@".ink_s0"];
+        BOOL damaged = [trouble isEqual:@"damaged"];
+        if (damaged) {
+            XCTAssertTrue([[NSData dataWithBytes:"damaged" length:7] writeToFile:counter atomically:YES]);
+        } else {
+            XCTAssertEqual(chmod([counter fileSystemRepresentation], 0), 0);
+        }
+        INKWalletStore *store = [[INKWalletStore alloc] initWithDirectory:directory];
+        INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:[store guardPath]];
+        INKPassphraseVerdict (^enter)(void) = ^{
+            return [store checkPassphrase:kINKFilePassphrase countedBy:guard mnemonic:NULL keys:NULL keysUnreadable:NULL];
+        };
+        XCTAssertEqual(enter(), INKPassphraseTooSoon, @"%@", trouble);
+        XCTAssertFalse([guard shouldWipe], @"%@", trouble);
+        BOOL forAWhile = [trouble isEqual:@"unreadable for a while"];
+        if (forAWhile) {
+            XCTAssertEqual(chmod([counter fileSystemRepresentation], 0600), 0);
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:counter], INKDataFromHex(kINKInstalledCounterFile));
+        } else {
+            uptime += 3599;
+            XCTAssertEqual(enter(), INKPassphraseTooSoon, @"%@", trouble);
+            uptime += 1;
+        }
+        XCTAssertEqual(enter(), INKPassphraseCorrect, @"%@", trouble);
+        XCTAssertEqual([guard attemptsNotShown], (NSInteger)(forAWhile ? 3 : 0), @"%@", trouble);
+    }
 }
 
 @end

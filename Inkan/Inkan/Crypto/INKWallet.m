@@ -34,6 +34,24 @@ static NSString *const kINKSubaddressPaymentIdError =
 static NSString *const kINKNothingToSignError = @"There is no transaction to sign";
 static NSString *const kINKNotTheShownTxError = @"This is not the transaction that was shown";
 
+// What monero_c says when it refuses something, and what the user is told instead. All
+// but the last come from the local patches (Scripts/patches/monero/0004 and 0005).
+static NSString *const kINKMoneroChangeError = @"change does not go to the main address";
+static NSString *const kINKChangeError = @"The change would not go to the main address of one of the wallet's "
+    @"first 50 accounts. A wallet restored from the 25 words might not find it.";
+static NSString *const kINKMoneroFormatError = @"Unknown format of outputs";
+static NSString *const kINKFormatError = @"The outputs are in a format that Inkan does not know. "
+    @"Cake Wallet may be newer than this version of Inkan.";
+static NSString *const kINKMoneroSubaddressesError = @"Too many new subaddresses in one import";
+static NSString *const kINKSubaddressesError =
+    @"The outputs need more new subaddresses than Inkan can prepare at once.";
+static NSString *const kINKMoneroPlaceholdersError = @"Too many placeholder outputs in one import";
+static NSString *const kINKPlaceholdersError = @"The outputs would need too much of the phone's memory.";
+// When an output is on none of the subaddresses in the table, or its keys are wrong.
+static NSString *const kINKMoneroUnknownOutputError = @"Failed to generate key image";
+static NSString *const kINKUnknownOutputError =
+    @"Inkan does not recognise one of the outputs. Its subaddress may be too far beyond those used so far.";
+
 static NSString *const kINKBase58Digits =
     @"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 static NSString *const kINKHexDigits = @"0123456789abcdefABCDEF";
@@ -98,8 +116,8 @@ static BOOL INKHasOnly(NSString *characters, NSString *string) {
     return [string rangeOfCharacterFromSet:others].location == NSNotFound;
 }
 
-// Copies a string returned by monero_c into an NSString and releases the C
-// buffer with MONERO_free. With zeroFirst the buffer is overwritten with
+// Copies a string returned by monero_c into a string that can be overwritten, and
+// releases the C buffer with MONERO_free. With zeroFirst the buffer is overwritten with
 // INKZeroCString before it is released (secret keys, seed).
 //
 // What monero_c returns:
@@ -118,12 +136,27 @@ static BOOL INKHasOnly(NSString *characters, NSString *string) {
 // An empty string may therefore be a literal, which cannot be told from a copy,
 // so it is never freed (at most a one-byte leak). It is returned as nil, which
 // is also how the empty failures of signUR and the exports reach callers.
-static NSString *INKTakeMoneroString(const char *cstr, BOOL zeroFirst) {
+static NSMutableString *INKTakeMoneroString(const char *cstr, BOOL zeroFirst) {
     if (!cstr || cstr[0] == '\0') return nil;
-    NSString *result = [NSString stringWithUTF8String:cstr];
+    NSMutableString *result = INKSecretString(cstr, strlen(cstr));
     if (zeroFirst) INKZeroCString((char *)cstr);
     MONERO_free((void *)cstr);
     return result;
+}
+
+// monero_c's `error` as the user is to read it.
+static NSString *INKReadableError(NSString *error) {
+    NSString *const pairs[][2] = {
+        { kINKMoneroChangeError, kINKChangeError },
+        { kINKMoneroFormatError, kINKFormatError },
+        { kINKMoneroSubaddressesError, kINKSubaddressesError },
+        { kINKMoneroPlaceholdersError, kINKPlaceholdersError },
+        { kINKMoneroUnknownOutputError, kINKUnknownOutputError },
+    };
+    for (size_t i = 0; error && i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+        if ([error rangeOfString:pairs[i][0]].location != NSNotFound) return pairs[i][1];
+    }
+    return error;
 }
 
 // YES when the first line of urString is an unsigned-transaction UR part
@@ -182,6 +215,8 @@ static BOOL INKRemoveLeftoverItem(NSString *path) {
 @property (nonatomic, assign) uint32_t accountsInTable;
 // YES when the last operation that needed the whole table did not get it.
 @property (nonatomic, assign) BOOL subaddressTableFailed;
+// The amounts signed for since the wallet was opened, a set for each address.
+@property (nonatomic, strong) NSMutableDictionary *signedPayments;
 // YES once the wallet is to be closed, which happens as soon as no call is under
 // way. Atomic: it is set without the lock.
 @property (atomic, assign) BOOL closeRequested;
@@ -190,6 +225,8 @@ static BOOL INKRemoveLeftoverItem(NSString *path) {
 - (BOOL)isFirstRequestToFill;
 - (void)keepUnsignedTx:(void *)unsignedTx details:(NSDictionary *)details;
 - (void)disposeOfKeptUnsignedTx;
+- (void)rememberPayment:(NSDictionary *)details;
+- (INKEarlierPayment)earlierPaymentLike:(NSDictionary *)details;
 - (BOOL)openWith:(void *(^)(void *manager))open;
 - (void)close;
 @end
@@ -214,6 +251,8 @@ static BOOL INKRemoveLeftoverItem(NSString *path) {
 + (void *)loadUnsignedTxUR:(NSString *)urString wallet:(void *)walletPtr;
 + (void)disposeOfUnsignedTx:(void *)unsignedTx;
 + (void)closeWallet:(void *)walletPtr manager:(void *)walletManagerPtr;
++ (BOOL)mixInSystemEntropy;
++ (void)endProcess;
 @end
 
 #pragma mark - The one lock around monero_c
@@ -399,6 +438,21 @@ static void INKRequestClose(INKMoneroHandle *handle) {
     if (unsignedTx) [INKWallet disposeOfUnsignedTx:unsignedTx];
 }
 
+// `details` always has both: see +unsignedTransactionDetailsForTxCount:....
+- (void)rememberPayment:(NSDictionary *)details {
+    if (!self.signedPayments) self.signedPayments = [NSMutableDictionary dictionary];
+    NSString *address = details[@"recipientAddress"];
+    NSMutableSet *amounts = self.signedPayments[address] ?: [NSMutableSet set];
+    [amounts addObject:[details[@"amount"] copy]];
+    self.signedPayments[address] = amounts;
+}
+
+- (INKEarlierPayment)earlierPaymentLike:(NSDictionary *)details {
+    NSSet *amounts = self.signedPayments[details[@"recipientAddress"]];
+    if (!amounts) return INKEarlierPaymentNone;
+    return [amounts containsObject:details[@"amount"]] ? INKEarlierPaymentOfSameAmount : INKEarlierPaymentToSameAddress;
+}
+
 // Does nothing the second time.
 - (void)close {
     // The transaction refers to the wallet, so it goes first.
@@ -408,6 +462,11 @@ static void INKRequestClose(INKMoneroHandle *handle) {
         // wallet object, whose secret keys are scrubbed types in wallet2.
         [INKWallet closeWallet:self.walletPtr manager:self.walletManagerPtr];
         self.walletPtr = NULL;
+        self.signedPayments = nil;
+        // The state of Monero's random number generator outlives the wallet, and
+        // leads back to every number drawn from it: the seed of a wallet made here,
+        // and the secrets of each signature, from which the spend key follows.
+        if (![INKWallet mixInSystemEntropy]) [INKWallet endProcess];
     }
     // The wallet manager is a process-wide singleton owned by monero_c; it is
     // not freed, only forgotten.
@@ -423,6 +482,13 @@ static void INKRequestClose(INKMoneroHandle *handle) {
     sINKMoneroLock = [[NSRecursiveLock alloc] init];
     sINKMoneroLock.name = @"INKWallet.monero";
     sINKPendingWork = [[NSMutableArray alloc] init];
+}
+
++ (BOOL)isWorking {
+    if (![sINKMoneroLock tryLock]) return YES;
+    sINKMoneroLockDepth++;
+    INKUnlockMonero(); // with the work that another thread could not do meanwhile
+    return NO;
 }
 
 // Lets the tests see that a call is waiting rather than guess from its delay.
@@ -514,34 +580,41 @@ static void INKRequestClose(INKMoneroHandle *handle) {
     (void)password;
     if (seedRejected) *seedRejected = (mnemonic == nil);
     if (!mnemonic) return nil;  // monero_c crashes on NULL
-    return [self initReportingFailure:^(int status) {
+    NSMutableData *seed = INKSecretBytes(mnemonic, YES);
+    self = [self initReportingFailure:^(int status) {
         if (seedRejected) *seedRejected = (status == kINKMoneroStatusError);
     } opener:^void *(void *manager) {
         return MONERO_WalletManager_recoveryWallet(manager, kINKNoWalletFile, kINKNoFilePassword,
-            [mnemonic UTF8String],
+            seed.bytes ?: "",  // no bytes at all: refused, as no seed can be like that
             0,  // MAINNET
             0,  // restoreHeight
             1,  // kdfRounds
             ""  // seedOffset
         );
     }];
+    INKZeroBytes(seed.mutableBytes, seed.length);
+    return self;
 }
 
 - (instancetype)initFromKeys:(NSString *)address
                      viewKey:(NSString *)viewKey
                     spendKey:(NSString *)spendKey {
     if (!address || !viewKey || !spendKey) return nil;  // monero_c crashes on NULL
-    return [self initReportingFailure:nil opener:^void *(void *manager) {
+    NSMutableData *view = INKSecretBytes(viewKey, YES), *spend = INKSecretBytes(spendKey, YES);
+    self = [self initReportingFailure:nil opener:^void *(void *manager) {
         return MONERO_WalletManager_createWalletFromKeys(manager, kINKNoWalletFile, kINKNoFilePassword,
             "English",
             0,  // MAINNET
             0,  // restoreHeight
             [address UTF8String],
-            [viewKey UTF8String],
-            [spendKey UTF8String],
+            view.bytes ?: "",
+            spend.bytes ?: "",
             1   // kdfRounds
         );
     }];
+    INKZeroBytes(view.mutableBytes, view.length);
+    INKZeroBytes(spend.mutableBytes, spend.length);
+    return self;
 }
 
 #pragma mark - Key accessors (thread-safe)
@@ -556,9 +629,9 @@ static void INKRequestClose(INKMoneroHandle *handle) {
     return result;
 }
 
-- (NSString *)secretSpendKey {
+- (NSMutableString *)secretSpendKey {
     INKLockMonero();
-    NSString *result = nil;
+    NSMutableString *result = nil;
     if (self.walletPtr) {
         result = INKTakeMoneroString(MONERO_Wallet_secretSpendKey(self.walletPtr), YES);
     }
@@ -566,9 +639,9 @@ static void INKRequestClose(INKMoneroHandle *handle) {
     return result;
 }
 
-- (NSString *)secretViewKey {
+- (NSMutableString *)secretViewKey {
     INKLockMonero();
-    NSString *result = nil;
+    NSMutableString *result = nil;
     if (self.walletPtr) {
         result = INKTakeMoneroString(MONERO_Wallet_secretViewKey(self.walletPtr), YES);
     }
@@ -596,9 +669,9 @@ static void INKRequestClose(INKMoneroHandle *handle) {
     return result;
 }
 
-- (NSString *)mnemonic {
+- (NSMutableString *)mnemonic {
     INKLockMonero();
-    NSString *result = nil;
+    NSMutableString *result = nil;
     if (self.walletPtr) {
         result = INKTakeMoneroString(MONERO_Wallet_seed(self.walletPtr, ""), YES);
     }
@@ -689,6 +762,17 @@ static void INKRequestClose(INKMoneroHandle *handle) {
 
 + (void)closeWallet:(void *)walletPtr manager:(void *)walletManagerPtr {
     MONERO_WalletManager_closeWallet(walletManagerPtr, walletPtr, false);
+}
+
++ (BOOL)mixInSystemEntropy {
+    return MONERO_addSystemEntropy();
+}
+
+// Nothing is lost by it: the wallet is closed, and a save that is under way
+// replaces both files or neither. Monero does the same when it cannot be seeded.
++ (void)endProcess {
+    NSLog(@"INKWallet: no random numbers from the system");
+    _exit(1);
 }
 
 #pragma mark - Which unsigned-transaction sets may be shown and signed
@@ -837,11 +921,14 @@ static void INKRequestClose(INKMoneroHandle *handle) {
             if (_handle.subaddressTableFailed) self.lastSignError = kINKSubaddressTableError;
         } else if (details) {
             result = INKTakeMoneroString(MONERO_UnsignedTransaction_signUR(unsignedTx, 130), NO);
+            if (result) {
+                [_handle rememberPayment:details];
+            }
         }
         if (!result && !self.lastSignError) {
             NSString *err = INKTakeMoneroString(MONERO_UnsignedTransaction_errorString(unsignedTx), NO);
             if (err) {
-                self.lastSignError = err;
+                self.lastSignError = INKReadableError(err);
                 NSLog(@"signLoadedUnsignedTransaction failed: %@", self.lastSignError);
             }
         }
@@ -870,8 +957,8 @@ static void INKRequestClose(INKMoneroHandle *handle) {
                 // When the set is refused, lastSignError says why.
                 result = [self checkedDetailsOfUnsignedTx:unsignedTx];
             } else if (unsignedTx) {
-                self.lastSignError = INKTakeMoneroString(
-                    MONERO_UnsignedTransaction_errorString(unsignedTx), NO);
+                self.lastSignError = INKReadableError(INKTakeMoneroString(
+                    MONERO_UnsignedTransaction_errorString(unsignedTx), NO));
             }
             if (result) {
                 // For -signLoadedUnsignedTransactionShownAs:.
@@ -881,6 +968,14 @@ static void INKRequestClose(INKMoneroHandle *handle) {
             }
         }
     }
+    INKUnlockMonero();
+    return result;
+}
+
+- (INKEarlierPayment)earlierPaymentLike:(NSDictionary *)details {
+    if (!details) return INKEarlierPaymentNone;
+    INKLockMonero();
+    INKEarlierPayment result = [_handle earlierPaymentLike:details];
     INKUnlockMonero();
     return result;
 }
@@ -951,11 +1046,17 @@ static void INKRequestClose(INKMoneroHandle *handle) {
         int status = MONERO_Wallet_status(self.walletPtr);
         if (status != 0) {
             NSString *err = INKTakeMoneroString(MONERO_Wallet_errorString(self.walletPtr), NO);
-            result = err ?: [NSString stringWithFormat:@"status=%d", status];
+            result = INKReadableError(err) ?: [NSString stringWithFormat:@"status=%d", status];
         }
     }
     INKUnlockMonero();
     return result;
+}
+
++ (BOOL)scanningAgainMayHelpAfter:(NSString *)error {
+    return ![@[kINKFormatError, kINKSubaddressesError, kINKPlaceholdersError, kINKUnknownOutputError,
+               kINKSubaddressTableError]
+        containsObject:error ?: @""];
 }
 
 #pragma mark - Cleanup
@@ -974,11 +1075,6 @@ static void INKRequestClose(INKMoneroHandle *handle) {
     INKRequestClose(_handle);
     INKDoWhenFree(closed);  // after the close, as the oldest goes first
 }
-
-// IMPORTANT: Callers must NOT cache return values of secretSpendKey, mnemonic,
-// etc. in NSString ivars. NSString is immutable and its backing memory cannot be
-// zeroed. Always call wallet.secretSpendKey directly when needed, and let the
-// transient NSString be released by ARC immediately after use.
 
 // Often on the main thread, so this must not wait for another wallet's call.
 - (void)dealloc {

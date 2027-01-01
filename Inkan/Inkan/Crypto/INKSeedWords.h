@@ -1,9 +1,15 @@
-// INKSeedWords.h
-// Colours the words of a seed while it is being typed: green for a word of
-// Monero's English list, red for one that is not and cannot become one.
+// INKSeedWords.h — The words of a seed, on the screens that show or take them
 #import <UIKit/UIKit.h>
 
-/// Colours every word in `text`, and underlines the red ones. `cursor` is where
+/// The words of `text`, whatever white space is between them. Each is in a string of its
+/// own that INKZeroString can overwrite. Leaves no other copy.
+NSArray *INKWordsOfSeed(NSString *text);
+
+/// The same words in one such string, with a space between them, and their number.
+NSMutableString *INKSeedWithSingleSpaces(NSString *text, NSUInteger *count);
+
+/// Colours every word in `text` while it is being typed: green for a word of Monero's
+/// English list, red and underlined for one that is not and cannot become one. `cursor` is where
 /// the user is typing, or NSNotFound: the word that ends or continues there
 /// keeps the normal colour while a word in the list starts with it.
 ///

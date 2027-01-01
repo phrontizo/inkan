@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#import "INKURFrames.h"
 #import "INKWelcomeViewController.h"
 #import "INKMainViewController.h"
 #import "INKUnlockViewController.h"
@@ -30,10 +31,24 @@
 #import "INKHeldWallet.h"
 #import "INKAppDelegate.h"
 #import "INKScreenAwake.h"
+#import "INKUnsignedTxFixtures.h"
 #import "INKSecurityUtils.h"
 #import <CoreImage/CoreImage.h>
 
 // Expose internal methods for testing
+@interface INKAppDelegate (Testing)
+- (void)lockIfIdle;
+- (NSTimeInterval)now;
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex;
+@end
+
+/// A touch, as iOS reports it to the application object.
+@interface INKTouchEvent : UIEvent
+@end
+@implementation INKTouchEvent
+- (UIEventType)type { return UIEventTypeTouches; }
+@end
+
 @interface INKWalletStore (Testing)
 + (NSString *)cachePassphraseFrom:(NSString *)passphrase;
 @end
@@ -43,6 +58,7 @@
 - (void)performUnlockWithPassphrase:(NSString *)passphrase;
 - (void)hideLoadingSpinner;
 - (void)performWipe;
+- (void)countdownTick;
 @end
 
 // Declarations of private methods (confirmed against the production sources)
@@ -136,6 +152,8 @@ static id INKWallet_initFromMnemonic_stub(__unused id self_arg, __unused SEL _cm
     [self.progressUpdates addObject:@(progress)];
 }
 
+- (void)scannerDidRefuseTooManyParts {}
+
 @end
 
 // iPhone 4 screen dimensions (points)
@@ -163,7 +181,9 @@ static id<INKOpenHandle> sOpened;
 @implementation INKStandInForIOS
 @end
 
-static const UIBackgroundTaskIdentifier kStandInTask = 1000000;
+// The task of the first stand-in. Each has a number of its own: a test may end while the
+// app still has a task of it to end, and the next stand-in must not count that as its own.
+static const UIBackgroundTaskIdentifier kFirstStandInTask = 1000000;
 static NSString *const kBegun = @"begun";
 static NSString *const kEnded = @"ended";
 static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
@@ -171,7 +191,21 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 @interface INKViewControllerTests : XCTestCase
 @end
 
+/// Scroll views add these by themselves, at any time. They are no part of a layout.
+/// Before iOS 13 they were image views.
+static BOOL INKIsScrollIndicator(UIView *view) {
+    return [view isKindOfClass:[UIImageView class]]
+        || [NSStringFromClass([view class]) rangeOfString:@"ScrollIndicator"].location != NSNotFound;
+}
+
 @implementation INKViewControllerTests
+
+- (void)setUp {
+    [super setUp];
+    // Tests of another class may have left a screen that keeps the phone awake. The app
+    // does not lock itself meanwhile.
+    [INKScreenAwake stopAll];
+}
 
 - (void)tearDown {
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:INKCakeConnectedKey];
@@ -236,44 +270,23 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 }
 
 - (void)testMainScreenShowsConnectWhenNotConnected {
-    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:INKCakeConnectedKey];
-    INKMainViewController *vc = [[INKMainViewController alloc] init];
-    vc.walletAddress = @"4test";
-    [vc loadView];
-    [vc viewDidLoad];
+    [self checkThatTheMainScreenShowsOnly:@"Connect to Cake Wallet" not:@"Sync with Cake Wallet" whenConnected:NO];
+}
 
-    BOOL foundConnect = NO;
-    for (UIView *subview in vc.view.subviews) {
-        if ([subview isKindOfClass:[UIButton class]]) {
-            UIButton *btn = (UIButton *)subview;
-            if ([[btn titleForState:UIControlStateNormal] rangeOfString:@"Connect"].location != NSNotFound) {
-                foundConnect = YES;
-            }
-        }
-    }
-    XCTAssertTrue(foundConnect, @"Should show Connect to Cake Wallet when not connected");
+/// Both buttons are always there, one of them hidden.
+- (void)checkThatTheMainScreenShowsOnly:(NSString *)shown not:(NSString *)hidden whenConnected:(BOOL)connected {
+    [[NSUserDefaults standardUserDefaults] setBool:connected forKey:INKCakeConnectedKey];
+    INKMainViewController *vc = [[INKMainViewController alloc] init];
+    XCTAssertNotNil(vc.view);
+    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:INKCakeConnectedKey];
+    XCTAssertNotNil([self buttonTitled:shown in:vc]);
+    XCTAssertNotNil([self buttonTitled:hidden in:vc]);
+    XCTAssertFalse([self buttonTitled:shown in:vc].hidden);
+    XCTAssertTrue([self buttonTitled:hidden in:vc].hidden);
 }
 
 - (void)testMainScreenShowsSyncWhenConnected {
-    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:INKCakeConnectedKey];
-    INKMainViewController *vc = [[INKMainViewController alloc] init];
-    vc.walletAddress = @"4test";
-    [vc loadView];
-    [vc viewDidLoad];
-
-    BOOL foundSync = NO;
-    for (UIView *subview in vc.view.subviews) {
-        if ([subview isKindOfClass:[UIButton class]]) {
-            UIButton *btn = (UIButton *)subview;
-            if ([[btn titleForState:UIControlStateNormal] rangeOfString:@"Sync"].location != NSNotFound) {
-                foundSync = YES;
-            }
-        }
-    }
-    XCTAssertTrue(foundSync, @"Should show Sync when connected");
-
-    // Clean up
-    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:INKCakeConnectedKey];
+    [self checkThatTheMainScreenShowsOnly:@"Sync with Cake Wallet" not:@"Connect to Cake Wallet" whenConnected:YES];
 }
 
 - (void)testMainScreenHasNoReceiveButton {
@@ -313,7 +326,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
 - (void)testSetPassphraseRejectsEmpty {
     INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-    vc.mnemonic = @"test mnemonic words";
+    vc.mnemonic = [@"test mnemonic words" mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
 
@@ -352,15 +365,15 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
         }
     }
     // Should have pushed a new VC
-    XCTAssertGreaterThan(nav.viewControllers.count, 1,
-        @"Tapping Create should push a new view controller");
+    XCTAssertEqual(nav.viewControllers.count, (NSUInteger)2);
+    XCTAssertEqual([nav.viewControllers.lastObject class], [INKCreateWalletViewController class]);
 }
 
 #pragma mark - Passphrase Validation
 
 - (void)testSetPassphraseRejectsMismatch {
     INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-    vc.mnemonic = @"test words";
+    vc.mnemonic = [@"test words" mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
 
@@ -397,12 +410,11 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 - (void)testMainScreenHasNoAddressQR {
     INKMainViewController *vc = [[INKMainViewController alloc] init];
     vc.walletAddress = @"4test";
-    [vc loadView];
-    [vc viewDidLoad];
-
-    for (UIView *sub in vc.view.subviews) {
-        XCTAssertFalse([sub isKindOfClass:[UIImageView class]],
-            @"Main screen is a signer — no address QR");
+    XCTAssertNotNil(vc.view);
+    for (UIView *sub in [self allSubviewsOf:vc.view]) {
+        if ([sub.superview isKindOfClass:[UIButton class]]) continue; // what UIKit draws a button with
+        XCTAssertFalse([sub isKindOfClass:[UIImageView class]], @"Main screen is a signer, so no address QR");
+        XCTAssertFalse([sub isKindOfClass:[INKAnimatedQRView class]]);
     }
 }
 
@@ -418,23 +430,14 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
 - (void)testExportViewKeyQRContainsInkanJSON {
     INKExportViewKeyViewController *vc = [self pairingScreenForANewWallet];
-
-    // The QR content should be bc-ur compatible JSON
-    // Find the instruction label to verify the screen rendered
-    BOOL foundInstructions = NO;
-    for (UIView *sub in vc.view.subviews) {
-        if ([sub isKindOfClass:[UILabel class]]) {
-            UILabel *lbl = (UILabel *)sub;
-            if (lbl.text && [lbl.text isEqualToString:@"In Cake Wallet:\n"
-                "1. Tap the wallet icon at the bottom\n"
-                "2. Tap 'Restore Wallet'\n"
-                "3. Select 'Cupcake App'\n"
-                "4. Scan this QR code"]) {
-                foundInstructions = YES;
-            }
-        }
-    }
-    XCTAssertTrue(foundInstructions, @"Should show Cupcake App instructions");
+    NSDictionary *payload = [self pairingPayloadIn:vc];
+    XCTAssertEqualObjects(payload[@"primaryAddress"], vc.wallet.primaryAddress);
+    XCTAssertEqualObjects(payload[@"privateViewKey"], vc.wallet.secretViewKey);
+    XCTAssertNotNil([self labelIn:vc containing:@"In Cake Wallet:\n"
+        "1. Tap the wallet icon at the bottom\n"
+        "2. Tap 'Restore Wallet'\n"
+        "3. Select 'Cupcake App'\n"
+        "4. Scan this QR code"], @"Should show Cupcake App instructions");
 }
 
 #pragma mark - Theme
@@ -480,7 +483,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
 - (void)testSetPassphraseHasScrollView {
     INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-    vc.mnemonic = @"test";
+    vc.mnemonic = [@"test" mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
 
@@ -683,7 +686,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     XCTAssertNotNil(errorText, @"An error label must be visible on the import screen");
     XCTAssertTrue([errorText rangeOfString:@"words, found"].location == NSNotFound,
         @"The error must come from the seed check, not the word count: %@", errorText);
-    XCTAssertTrue([errorText rangeOfString:@"Invalid mnemonic"].location != NSNotFound, @"%@", errorText);
+    XCTAssertTrue([errorText rangeOfString:@"Invalid mnemonic"].length > 0, @"%@", errorText);
     XCTAssertFalse([tmpStore walletExists], @"Nothing may be saved for an invalid seed");
 
     appDelegate.walletStore = originalStore;
@@ -710,7 +713,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 /// Opening a wallet writes nothing, so a full disk is never the reason.
 - (void)assertImportErrorDoesNotSendTheUserToFreeSpaceAndFits:(UILabel *)errorLabel {
     XCTAssertTrue([errorLabel.text rangeOfString:@"space"].location == NSNotFound, @"%@", errorLabel.text);
-    XCTAssertTrue([errorLabel.text rangeOfString:@"Try again, or restart Inkan"].location != NSNotFound,
+    XCTAssertTrue([errorLabel.text rangeOfString:@"Try again, or restart Inkan"].length > 0,
         @"%@", errorLabel.text);
     // 280pt wide on the phone: 320pt less a 20pt margin on each side.
     XCTAssertLessThanOrEqual(
@@ -775,9 +778,9 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
     // Set up the passphrase screen as if we came from import
     INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-    vc.mnemonic = @"abandon abandon abandon abandon abandon abandon abandon abandon "
+    vc.mnemonic = [@"abandon abandon abandon abandon abandon abandon abandon abandon "
         @"abandon abandon abandon abandon abandon abandon abandon abandon "
-        @"abandon abandon abandon abandon abandon abandon abandon abandon about";
+        @"abandon abandon abandon abandon abandon abandon abandon abandon about" mutableCopy];
     vc.isImporting = YES;
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     [vc loadView];
@@ -822,7 +825,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     // Verify the saved wallet can be loaded back with the same passphrase
     NSString *loaded = [tmpStore loadMnemonicWithPassphrase:@"testpass123"];
     XCTAssertNotNil(loaded, @"Should be able to load mnemonic with correct passphrase");
-    XCTAssertTrue([loaded rangeOfString:@"abandon"].location != NSNotFound,
+    XCTAssertTrue([loaded rangeOfString:@"abandon"].length > 0,
         @"Loaded mnemonic should contain the original words");
 
     // Verify wrong passphrase fails
@@ -1017,9 +1020,9 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     XCTAssertEqualObjects([[NSBundle mainBundle] bundleIdentifier], @"com.phrontizo.inkan");
 }
 
-- (void)testUndecryptableGuardFileWipesAndShowsNoCrash {
-    // A guard file that cannot be decrypted is treated as tampering: the
-    // unlock screen must wipe the wallet rather than crash or reset the counter.
+- (void)testAnUndecryptableGuardFileKeepsTheWalletAndCausesADelay {
+    // The phone may have written the counter badly. Whoever damages it on purpose
+    // could as well delete it, so there is nothing to gain from a wipe.
     NSString *tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"test_undecryptable_guard_%@", [[NSUUID UUID] UUIDString]]];
     [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir
@@ -1030,7 +1033,6 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
     uint8_t bytes[128];
     XCTAssertEqual(SecRandomCopyBytes(kSecRandomDefault, sizeof(bytes), bytes), 0);
-    // With a device key: without one it would not be tampering.
     [[self storedGuardOf:store] reset];
     [[NSData dataWithBytes:bytes length:sizeof(bytes)] writeToFile:[store guardPath] atomically:YES];
 
@@ -1039,15 +1041,19 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     appDelegate.walletStore = store;
 
     INKUnlockViewController *vc = [[INKUnlockViewController alloc] init];
-    XCTAssertNoThrow([vc view], @"Loading the unlock screen over a tampered guard must not throw");
+    XCTAssertNoThrow([vc view], @"Loading the unlock screen over a damaged guard must not throw");
 
     appDelegate.walletStore = originalStore;
 
-    XCTAssertFalse([[NSFileManager defaultManager]
-        fileExistsAtPath:[tmpDir stringByAppendingPathComponent:@"wallet.enc"]],
-        @"Undecryptable guard file must wipe wallet.enc");
-    XCTAssertFalse([store walletExists]);
+    XCTAssertEqualObjects([store loadMnemonicWithPassphrase:@"pass"], @"test mnemonic");
+    UILabel *warning = [vc valueForKey:@"warningLabel"];
+    XCTAssertFalse(warning.hidden);
+    XCTAssertEqualObjects(warning.text,
+        @"The count of wrong passphrases is lost. Wait an hour. Your wallet is unchanged.");
+    XCTAssertFalse([[vc valueForKey:@"unlockButton"] isEnabled]);
+    XCTAssertGreaterThan([(INKBruteForceGuard *)[vc valueForKey:@"guard"] remainingDelaySeconds], 3500.0);
 
+    [store wipe];
     [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
 }
 
@@ -1069,7 +1075,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     NSIndexPath *indexPath = [NSIndexPath indexPathForRow:3 inSection:0];
     UITableViewCell *cell = [table.dataSource tableView:table cellForRowAtIndexPath:indexPath];
     XCTAssertNotNil(cell, @"Should have a cell at row 3");
-    XCTAssertTrue([cell.textLabel.text rangeOfString:@"Change Passphrase"].location != NSNotFound,
+    XCTAssertTrue([cell.textLabel.text rangeOfString:@"Change Passphrase"].length > 0,
         @"Row 3 should be 'Change Passphrase', got '%@'", cell.textLabel.text);
 }
 
@@ -1089,7 +1095,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     NSIndexPath *indexPath = [NSIndexPath indexPathForRow:1 inSection:0];
     UITableViewCell *cell = [table.dataSource tableView:table cellForRowAtIndexPath:indexPath];
     XCTAssertNotNil(cell, @"Should have a cell at row 1");
-    XCTAssertTrue([cell.textLabel.text rangeOfString:@"View Mnemonic Seed"].location != NSNotFound,
+    XCTAssertTrue([cell.textLabel.text rangeOfString:@"View Mnemonic Seed"].length > 0,
         @"Row 1 should be 'View Mnemonic Seed', got '%@'", cell.textLabel.text);
 }
 
@@ -1289,35 +1295,35 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 - (void)testSignTransactionUnsignedTXPushesReview {
     INKScanTransactionViewController *vc = [[INKScanTransactionViewController alloc] init];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
-    [vc loadView];
-    [vc viewDidLoad];
-
-    id<INKQRScannerDelegate> delegate = (id<INKQRScannerDelegate>)vc;
-    NSUInteger countBefore = nav.viewControllers.count;
-    [delegate scannerDidCompleteURPayload:@"ur:xmr-txunsigned/1-1/testdata"];
-    NSUInteger countAfter = nav.viewControllers.count;
-
-    XCTAssertEqual(countBefore, countAfter,
-        @"Navigation must be deferred to main queue, not synchronous");
+    XCTAssertNotNil(vc.view);
+    [(id<INKQRScannerDelegate>)vc scannerDidCompleteURPayload:@"ur:xmr-txunsigned/1-1/testdata"];
+    XCTAssertTrue([self waitUntil:^BOOL{ return nav.viewControllers.count == 2; } timeout:5.0]);
+    INKReviewTransactionViewController *review = nav.viewControllers.lastObject;
+    XCTAssertEqual([review class], [INKReviewTransactionViewController class]);
+    XCTAssertEqualObjects(review.urPayload, @"ur:xmr-txunsigned/1-1/testdata");
 }
 
 - (void)testSignTransactionOutputsPayloadShowsActivityIndicator {
     INKScanTransactionViewController *vc = [[INKScanTransactionViewController alloc] init];
     UINavigationController *nav __attribute__((unused)) =
         [[UINavigationController alloc] initWithRootViewController:vc];
-    [vc loadView];
-    [vc viewDidLoad];
-
-    id<INKQRScannerDelegate> delegate = (id<INKQRScannerDelegate>)vc;
-    [delegate scannerDidCompleteURPayload:@"ur:xmr-output/1-1/testdata"];
-
-    BOOL hasSpinner = NO;
-    for (UIView *sub in [self allSubviewsOf:vc.view]) {
-        if ([sub isKindOfClass:[UIActivityIndicatorView class]]) {
-            hasSpinner = YES;
+    XCTAssertNotNil(vc.view);
+    BOOL (^spins)(void) = ^BOOL{
+        for (UIView *sub in [self allSubviewsOf:vc.view]) {
+            if ([sub isKindOfClass:[UIActivityIndicatorView class]] && !sub.hidden) {
+                return [(UIActivityIndicatorView *)sub isAnimating];
+            }
         }
-    }
-    XCTAssertTrue(hasSpinner, @"Should have UIActivityIndicatorView for importing state");
+        return NO;
+    };
+    XCTAssertFalse(spins());
+    [(id<INKQRScannerDelegate>)vc scannerDidCompleteURPayload:@"ur:xmr-output/1-1/testdata"];
+    __block BOOL looked = NO, spun = NO;
+    // Runs right after the screen has started the import, and before the import can end.
+    dispatch_async(dispatch_get_main_queue(), ^{ spun = spins(); looked = YES; });
+    XCTAssertTrue([self waitUntil:^BOOL{ return looked; } timeout:5.0]);
+    XCTAssertTrue(spun, @"Should spin while it imports");
+    XCTAssertTrue([self waitUntil:^BOOL{ return !spins(); } timeout:5.0]);
 }
 
 - (void)testSignTransactionHasAnimatedQRView {
@@ -1450,7 +1456,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
 - (void)testSetPassphraseLayoutFitsIPhone4 {
     INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-    vc.mnemonic = @"test words here";
+    vc.mnemonic = [@"test words here" mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
     [self assertLayoutFitsIPhone4:vc name:@"SetPassphrase"];
@@ -1458,7 +1464,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
 - (void)testMnemonicBackupLayoutFitsIPhone4 {
     INKMnemonicBackupViewController *vc = [[INKMnemonicBackupViewController alloc] init];
-    vc.mnemonic = @"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    vc.mnemonic = [@"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about" mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
     [self assertLayoutFitsIPhone4:vc name:@"MnemonicBackup"];
@@ -1510,13 +1516,14 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     [scanner startScanning];
 
     // Feed a single-frame UR with no sequence header
-    [scanner processQRContent:@"ur:xmr-txunsigned/singleframepayload"];
+    NSString *code = [INKURFrames codeOfType:@"xmr-txunsigned" contents:[INKURFrames bytes:50]];
+    [scanner processQRContent:code];
 
     // The scanner should have called scannerDidDetectQRCode:
     XCTAssertEqual(spy.detectedCodes.count, (NSUInteger)1,
                    @"Scanner should detect the QR code");
     XCTAssertEqualObjects(spy.detectedCodes.firstObject,
-                          @"ur:xmr-txunsigned/singleframepayload",
+                          code,
                           @"Detected code should match input");
 
     // The scanner should have marked itself completed for a single-frame UR
@@ -1527,11 +1534,10 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     // Delegate should have received the completion callback
     XCTAssertEqual(spy.completionCount, (NSUInteger)1,
                    @"Delegate should receive exactly one completion");
-    XCTAssertNotNil(spy.completedPayload,
-                    @"Completed payload should not be nil");
+    XCTAssertEqualObjects(spy.completedPayload, code);
 
     // Feeding another QR after completion should be ignored
-    [scanner processQRContent:@"ur:xmr-txunsigned/anotherpayload"];
+    [scanner processQRContent:[INKURFrames codeOfType:@"xmr-txunsigned" contents:[INKURFrames bytes:51]]];
     XCTAssertEqual(spy.detectedCodes.count, (NSUInteger)1,
                    @"Second QR should be ignored after completion");
     XCTAssertEqual(spy.completionCount, (NSUInteger)1,
@@ -1546,7 +1552,8 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     [scanner startScanning];
 
     // Feed first part of a 2-part UR
-    [scanner processQRContent:@"ur:xmr-txunsigned/1-2/firstpart"];
+    NSArray *frames = [INKURFrames framesOfType:@"xmr-txunsigned" contents:[INKURFrames bytes:200] length:100 count:3];
+    [scanner processQRContent:frames[0]];
 
     // Should have detected the first QR code
     XCTAssertEqual(spy.detectedCodes.count, (NSUInteger)1,
@@ -1563,7 +1570,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
                    @"Delegate should not have received completion yet");
 
     // Feed the second part
-    [scanner processQRContent:@"ur:xmr-txunsigned/2-2/secondpart"];
+    [scanner processQRContent:frames[1]];
 
     // Both QR codes should have been detected
     XCTAssertEqual(spy.detectedCodes.count, (NSUInteger)2,
@@ -1580,7 +1587,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
                    @"Delegate should receive exactly one completion");
 
     // Feed another and verify it's ignored
-    [scanner processQRContent:@"ur:xmr-txunsigned/extra"];
+    [scanner processQRContent:frames[2]];
     XCTAssertEqual(spy.detectedCodes.count, (NSUInteger)2,
                    @"Extra QR should be ignored after completion");
 }
@@ -1660,7 +1667,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
 #pragma mark - Settings: change passphrase clears sensitive data on mismatch
 
-- (void)testSettingsChangePassClearsAssociatedObjectsOnMismatch {
+- (void)testAConfirmationThatDiffersDropsThePassphraseChange {
     // Set up a wallet store with a real saved mnemonic
     NSString *tmpDir = [NSTemporaryDirectory()
         stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
@@ -1714,18 +1721,11 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     [[step3 textFieldAtIndex:0] setText:@"WRONG123"];
     [delegate alertView:step3 clickedButtonAtIndex:1];
 
-    // Try to re-enter step 1 and extract the mnemonic with correct pass.
-    // If associated objects were properly cleared, step 3 retry should
-    // NOT have leftover data. We verify by checking all associated objects
-    // (using the same keys the implementation uses) are nil.
-    // Since we can't directly read the keys from another TU, we verify
-    // that repeating step 3 with correct confirmation but no prior step 1/2
-    // does NOT save anything (because pendingMnemonic should be nil).
+    // Answering the last question again, now with the passphrase of step 2, must
+    // save nothing: nothing of the change may be left.
     NSString *beforeMnemonic = [store loadMnemonicWithPassphrase:@"oldpass"];
     XCTAssertNotNil(beforeMnemonic, @"Original wallet should still exist");
 
-    // If pendingMnemonic was NOT cleared, repeating step 3 with matching
-    // passphrase would try to save the stale mnemonic with a new passphrase.
     UIAlertView *step3retry = [[UIAlertView alloc]
         initWithTitle:@"" message:@"" delegate:vc
         cancelButtonTitle:@"Cancel" otherButtonTitles:@"Save", nil];
@@ -1736,8 +1736,6 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     // Saving, if there is anything to save, runs on a background thread.
     XCTAssertTrue([self waitForSettingsBackgroundWork:vc]);
 
-    // Wallet should still use old passphrase (the stale retry shouldn't
-    // have re-encrypted with "newpass12" using leftover pendingMnemonic).
     XCTAssertEqualObjects([store loadMnemonicWithPassphrase:@"oldpass"], mnemonic,
         @"Wallet must still open with old passphrase — mismatch should not "
         @"have left stale data enabling an unintended re-encryption");
@@ -1895,17 +1893,20 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
         @"Back button should be visible when pushed with a wallet");
 }
 
-- (void)testUnlockVCHasNoPendingMnemonicProperty {
-    // Verify that INKUnlockViewController no longer exposes pendingMnemonic
-    // and pendingPassphrase properties (they should be passed as thread params
-    // to avoid cross-thread data races on nonatomic properties).
-    INKUnlockViewController *vc = [[INKUnlockViewController alloc] init];
-    objc_property_t pendingMnemonic = class_getProperty([vc class], "pendingMnemonic");
-    objc_property_t pendingPassphrase = class_getProperty([vc class], "pendingPassphrase");
-    XCTAssertTrue(pendingMnemonic == NULL,
-        @"pendingMnemonic property should be removed (pass via thread object param instead)");
-    XCTAssertTrue(pendingPassphrase == NULL,
-        @"pendingPassphrase property should be removed (pass via thread object param instead)");
+/// The strings that an object keeps in its own variables.
+- (NSArray *)stringsKeptBy:(id)object {
+    NSMutableArray *strings = [NSMutableArray array];
+    for (Class cls = [object class]; [NSStringFromClass(cls) hasPrefix:@"INK"]; cls = class_getSuperclass(cls)) {
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+        for (unsigned int i = 0; i < count; i++) {
+            if (ivar_getTypeEncoding(ivars[i])[0] != '@') continue;
+            id value = object_getIvar(object, ivars[i]);
+            if ([value isKindOfClass:[NSString class]]) [strings addObject:value];
+        }
+        free(ivars);
+    }
+    return strings;
 }
 
 - (void)testWalletStorePropertyIsAtomic {
@@ -1941,12 +1942,11 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
                        @"ur:xmr-output/3-3/part3"];
     [qrView startAnimatingWithURParts:parts];
 
-    // After startAnimating, only current frame should be cached (lazy rendering)
+    // All of them at once would take more memory than the iPhone 4 has to spare.
     NSMutableDictionary *cache = [qrView valueForKey:@"frameCache"];
     XCTAssertNotNil(cache,
         @"Should have frame cache after startAnimating");
-    XCTAssertTrue(cache.count <= 32u,
-        @"Lazy cache should hold at most 32 frames, not all %lu", (unsigned long)parts.count);
+    XCTAssertEqualObjects(cache.allKeys, @[@0], @"Only the frame that is shown");
 
     // The displayed frame (0) should be a UIImage
     UIImageView *imageView = [qrView valueForKey:@"qrImageView"];
@@ -1957,32 +1957,19 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 - (void)testAnimatedQRViewDisplayFrameRendersOnDemand {
     INKAnimatedQRView *qrView = [[INKAnimatedQRView alloc]
         initWithFrame:CGRectMake(0, 0, 200, 200)];
-    NSArray *parts = @[@"ur:xmr-output/1-2/part1", @"ur:xmr-output/2-2/part2"];
-    [qrView startAnimatingWithURParts:parts];
-
+    [qrView startAnimatingWithURParts:@[@"ur:xmr-output/1-2/part1", @"ur:xmr-output/2-2/part2"]];
     UIImageView *imageView = [qrView valueForKey:@"qrImageView"];
+    UIImage *first = imageView.image;
+    XCTAssertNotNil(first);
 
-    // After start, frame 0 should be displayed
-    XCTAssertNotNil(imageView.image,
-        @"displayFrame should render current frame on demand");
-
-    __unused UIImage *frame0Image = imageView.image;
-
-    // Advance frame: (0+1)%2 = 1
     [qrView performSelector:@selector(advanceFrame)];
-    XCTAssertNotNil(imageView.image,
-        @"After advance, frame 1 should be rendered on demand");
+    UIImage *second = imageView.image;
+    XCTAssertNotNil(second);
+    XCTAssertNotEqualObjects(UIImagePNGRepresentation(second), UIImagePNGRepresentation(first));
+    XCTAssertEqual([[qrView valueForKey:@"frameCache"] count], (NSUInteger)2);
 
-    // Advance again: (1+1)%2 = 0, wraps back to frame 0
     [qrView performSelector:@selector(advanceFrame)];
-    XCTAssertNotNil(imageView.image,
-        @"After wrapping, frame 0 should be rendered again");
-
-    // Cached frame 0 should be the same object (pointer equality from cache)
-    NSMutableDictionary *cache = [qrView valueForKey:@"frameCache"];
-    XCTAssertNotNil(cache[@0],
-        @"Frame 0 should be in the cache after being displayed");
-
+    XCTAssertEqual(imageView.image, first, @"The first one again, not drawn again");
     [qrView stopAnimating];
 }
 
@@ -2024,7 +2011,9 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
         @"Placeholder should be a UIImage, not nil");
 
     // Advance to frame 1 and verify it also produces a placeholder
+    UIImage *first = imageView.image;
     [qrView performSelector:@selector(advanceFrame)];
+    XCTAssertNotEqual(imageView.image, first, @"Not what was there before");
     XCTAssertNotNil(imageView.image,
         @"Frame 1 with zero-size bounds must also produce a placeholder UIImage");
     XCTAssertTrue([imageView.image isKindOfClass:[UIImage class]],
@@ -2206,10 +2195,17 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     XCTAssertLessThanOrEqual(
         [warning sizeThatFits:CGSizeMake(kIPhone4Width - 40.0, CGFLOAT_MAX)].height,
         warning.bounds.size.height, @"The warning is cut off on an iPhone 4: %@", warning.text);
+    // Above a keyboard the form is this high, and UIKit's scroll indicator lies over the
+    // warning. An earlier test can leave a keyboard, so it is tried here each time.
+    CGRect whole = form.frame;
+    form.frame = CGRectMake(0.0, 0.0, kIPhone4Width, 251.0);
+    [form flashScrollIndicators];
+    [form layoutIfNeeded];
     for (UIView *other in warning.superview.subviews) {
-        if (other == warning || other.hidden || [other isKindOfClass:[UIImageView class]]) continue;
+        if (other == warning || other.hidden || INKIsScrollIndicator(other)) continue;
         XCTAssertFalse(CGRectIntersectsRect(other.frame, warning.frame), @"Overlaps %@", other);
     }
+    form.frame = whole;
     return warning.hidden ? nil : warning.text;
 }
 
@@ -2222,7 +2218,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 - (void)assertWarningLeavesTheWalletAlone:(NSString *)warning {
     NSString *text = [warning lowercaseString];
     for (NSString *part in @[@"your wallet data has not been changed", @"restart inkan"]) {
-        XCTAssertTrue([text rangeOfString:part].location != NSNotFound, @"'%@' not in: %@", part, warning);
+        XCTAssertTrue([text rangeOfString:part].length > 0, @"'%@' not in: %@", part, warning);
     }
     // Opening the wallet writes nothing, so a full disk is not the reason then.
     BOOL aboutOpening = [text rangeOfString:@"could not open the wallet"].location != NSNotFound;
@@ -2246,7 +2242,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
             NSString *warning = [self warningAfterUnlocking:vc with:@"testpass123"];
 
             [self assertWarningLeavesTheWalletAlone:warning];
-            XCTAssertTrue([warning rangeOfString:@"Could not open the wallet"].location != NSNotFound, @"%@", warning);
+            XCTAssertTrue([warning rangeOfString:@"Could not open the wallet"].length > 0, @"%@", warning);
             XCTAssertEqualObjects([self walletFileOf:store], before, @"The warning must be true");
             XCTAssertEqual([self failedAttemptsOf:vc], (NSUInteger)0);
             XCTAssertEqual(nav.viewControllers.count, (NSUInteger)1, @"No wallet, no main screen");
@@ -2277,7 +2273,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
             NSString *warning = [self warningAfterUnlocking:vc with:@"testpass123"];
 
             [self assertWarningLeavesTheWalletAlone:warning];
-            XCTAssertTrue([warning rangeOfString:@"Could not read the wallet file"].location != NSNotFound, @"%@", warning);
+            XCTAssertTrue([warning rangeOfString:@"Could not read the wallet file"].length > 0, @"%@", warning);
             XCTAssertEqual([self failedAttemptsOf:vc], (NSUInteger)0);
             XCTAssertEqual(chmod(path, 0600), 0);
         }
@@ -2300,8 +2296,8 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
         NSString *warning = [self warningAfterUnlocking:vc with:@"testpass123"];
         for (NSString *part in @[@"failed its integrity check", @"changed your passphrase, try the new one",
-                                 @"wipe and re-import"]) {
-            XCTAssertTrue([warning rangeOfString:part].location != NSNotFound, @"'%@' not in: %@", part, warning);
+                                 @"wipe and import the 25 words again"]) {
+            XCTAssertTrue([warning rangeOfString:part].length > 0, @"'%@' not in: %@", part, warning);
         }
         XCTAssertEqual([self failedAttemptsOf:vc], (NSUInteger)0, @"The passphrase was right");
 
@@ -2313,9 +2309,9 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
     }];
 }
 
-// Wiping deletes the device key that the attempt counter is encrypted with. A
-// counter written afterwards with the old key would look tampered with, and the
-// unlock screen would erase the next wallet as soon as it appeared.
+// Wiping deletes the device key that the attempt counter is encrypted with. Nobody
+// could read a counter written afterwards with the old key, and the next wallet
+// would begin with an hour's delay.
 - (void)testAWalletMadeAfterAWipeIsNotErasedByTheUnlockScreen {
     [self withTemporaryStore:^(INKWalletStore *store) {
         [self recordAlerts];
@@ -2331,6 +2327,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
         XCTAssertNotNil(unlock.view);
         XCTAssertTrue([store walletExists], @"The new wallet has been erased");
         XCTAssertEqual([self failedAttemptsOf:unlock], (NSUInteger)0);
+        XCTAssertTrue([[unlock valueForKey:@"unlockButton"] isEnabled], @"No delay either");
     }];
 }
 
@@ -2444,14 +2441,14 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
                 INKSettingsViewController *vc = [self settingsScreenIn:&nav];
                 INKBruteForceGuard *guard = [vc valueForKey:@"guard"];
                 for (int i = 0; i < 9; i++) [guard recordFailedAttempt];
-                [guard setValue:[NSDate distantPast] forKey:@"lastAttempt"];
+                [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:0]];
                 XCTAssertTrue([guard isDelayElapsed], @"Precondition");
 
                 [self answer:tag.integerValue with:@"testpass123" on:vc];
 
                 NSString *said = alerts.lastObject;
                 NSString *expected = damaged.boolValue ? @"failed its integrity check" : @"Could not read the wallet file";
-                XCTAssertTrue([said rangeOfString:expected].location != NSNotFound, @"%@: %@", tag, said);
+                XCTAssertTrue([said rangeOfString:expected].length > 0, @"%@: %@", tag, said);
                 XCTAssertTrue([[said lowercaseString] rangeOfString:@"incorrect"].location == NSNotFound, @"%@", said);
                 XCTAssertEqual([guard failedAttemptCount], (NSInteger)9, @"%@", tag);
                 XCTAssertEqual(chmod(path, 0600), 0, @"The wallet is still there");
@@ -2476,7 +2473,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
                 INKBruteForceGuard *guard = [vc valueForKey:@"guard"];
                 [self answer:tag.integerValue with:@"wrongpass" on:vc];
                 XCTAssertEqual([guard failedAttemptCount], (NSInteger)1, @"%@", tag);
-                XCTAssertTrue([alerts.lastObject rangeOfString:@"Incorrect"].location != NSNotFound, @"%@", alerts);
+                XCTAssertTrue([alerts.lastObject rangeOfString:@"Incorrect"].length > 0, @"%@", alerts);
                 [guard reset];
             }];
         }
@@ -2522,7 +2519,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
         INKSettingsViewController *vc = [self settingsScreenIn:&nav];
         [self answer:200 with:@"testpass123" on:vc];
         XCTAssertEqual(alerts.count, (NSUInteger)1);
-        XCTAssertTrue([alerts.lastObject rangeOfString:@"Could not read the wallet file"].location != NSNotFound, @"%@", alerts);
+        XCTAssertTrue([alerts.lastObject rangeOfString:@"Could not read the wallet file"].length > 0, @"%@", alerts);
         XCTAssertEqual([(INKBruteForceGuard *)[vc valueForKey:@"guard"] failedAttemptCount], (NSInteger)0);
         XCTAssertEqual(chmod(path, 0600), 0);
         XCTAssertEqualObjects([store loadCachedKeysWithPassphrase:@"testpass123"][INKRestoreHeightKey], @7);
@@ -2812,28 +2809,9 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
         [self answer:100 with:@"testpass123" on:settings];
         XCTAssertEqual(alerts.count, (NSUInteger)1);
-        XCTAssertTrue([alerts.lastObject rangeOfString:@"Too many attempts. Try again in "].location != NSNotFound, @"%@", alerts);
+        XCTAssertTrue([alerts.lastObject rangeOfString:@"Too many attempts. Try again in "].length > 0, @"%@", alerts);
         XCTAssertEqual(nav.topViewController, settings);
         XCTAssertEqual([[self storedGuardOf:store] failedAttemptCount], (NSInteger)4);
-    }];
-}
-
-- (void)testScreensSayWhenAnAttemptCannotBeRecorded {
-    [self withTemporaryStore:^(INKWalletStore *store) {
-        NSMutableArray *alerts = [self recordAlerts];
-        [store saveMnemonic:kINKTestValidSeed withPassphrase:@"testpass123"];
-        const char *dir = [[[store guardPath] stringByDeletingLastPathComponent] fileSystemRepresentation];
-        INKUnlockViewController *unlock = [[INKUnlockViewController alloc] init];
-        UINavigationController *nav = nil;
-        INKSettingsViewController *settings = [self settingsScreenIn:&nav];
-        XCTAssertEqual(chmod(dir, 0500), 0);
-        NSString *warning = [self warningAfterUnlocking:unlock with:@"testpass123"];
-        [self answer:200 with:@"testpass123" on:settings];
-        XCTAssertEqual(chmod(dir, 0700), 0);
-        for (NSString *said in @[warning, alerts.lastObject ?: @""]) {
-            [self assertWarningLeavesTheWalletAlone:said];
-            XCTAssertTrue([said rangeOfString:@"passphrase was not checked"].location != NSNotFound, @"%@", said);
-        }
     }];
 }
 
@@ -2875,7 +2853,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
         NSString *said = alerts.lastObject;
         for (NSString *part in @[@"not been changed", @"current passphrase still", @"free space"]) {
-            XCTAssertTrue([said rangeOfString:part].location != NSNotFound, @"'%@' not in: %@", part, said);
+            XCTAssertTrue([said rangeOfString:part].length > 0, @"'%@' not in: %@", part, said);
         }
         XCTAssertEqualObjects([store loadMnemonicWithPassphrase:@"oldpass12"], kINKTestValidSeed);
         XCTAssertEqualObjects([store loadCachedKeysWithPassphrase:@"oldpass12"][INKRestoreHeightKey], @7);
@@ -2938,12 +2916,14 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 
 /// Records the alerts whose delegate is set to nil, and those dismissed. The
 /// present SDK declares the delegate weak; on iOS 7 it is not cleared for us.
-- (void)recordClearedDelegates:(NSMutableArray *)cleared dismissals:(NSMutableArray *)dismissed {
+/// Only those in `alerts`, which this test has shown: a screen of an earlier test may
+/// still be there and close its own.
+- (void)recordClearedDelegates:(NSMutableArray *)cleared dismissals:(NSMutableArray *)dismissed of:(NSArray *)alerts {
     Method set = class_getInstanceMethod([UIAlertView class], @selector(setDelegate:));
     typedef void (*Set)(id, SEL, id);
     Set originalSet = (Set)method_getImplementation(set);
     method_setImplementation(set, imp_implementationWithBlock(^(UIAlertView *alert, id delegate) {
-        if (!delegate) [cleared addObject:alert];
+        if (!delegate && [alerts containsObject:alert]) [cleared addObject:alert];
         originalSet(alert, @selector(setDelegate:), delegate);
     }));
     Method dismiss = class_getInstanceMethod([UIAlertView class], @selector(dismissWithClickedButtonIndex:animated:));
@@ -2951,7 +2931,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
         imp_implementationWithBlock(^(UIAlertView *alert, NSInteger index, BOOL animated) {
             XCTAssertEqual(index, alert.cancelButtonIndex);
             XCTAssertFalse(animated);
-            [dismissed addObject:alert];
+            if ([alerts containsObject:alert]) [dismissed addObject:alert];
         }));
     [self addTeardownBlock:^{
         method_setImplementation(set, (IMP)originalSet);
@@ -2982,7 +2962,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
                 [store saveMnemonic:kINKTestValidSeed withPassphrase:@"oldpass12"];
                 NSMutableArray *alerts = [self recordAlertViews];
                 NSMutableArray *cleared = [NSMutableArray array], *dismissed = [NSMutableArray array];
-                [self recordClearedDelegates:cleared dismissals:dismissed];
+                [self recordClearedDelegates:cleared dismissals:dismissed of:alerts];
                 UINavigationController *nav = nil;
                 __weak INKSettingsViewController *weakSettings = nil;
                 UIAlertView *open = nil;
@@ -3076,10 +3056,10 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
                 [self answer:tag.integerValue with:@"wrongpass" on:vc];
                 NSString *said = alerts.lastObject;
                 NSString *count = [NSString stringWithFormat:@"(%@/10 attempts)", n];
-                XCTAssertTrue([said rangeOfString:count].location != NSNotFound, @"%@", said);
-                XCTAssertTrue([said rangeOfString:@"passphrase"].location != NSNotFound, @"%@", said);
+                XCTAssertTrue([said rangeOfString:count].length > 0, @"%@", said);
+                XCTAssertTrue([said rangeOfString:@"passphrase"].length > 0, @"%@", said);
                 if ([left[n] length] > 0) {
-                    XCTAssertTrue([said rangeOfString:left[n]].location != NSNotFound, @"%@", said);
+                    XCTAssertTrue([said rangeOfString:left[n]].length > 0, @"%@", said);
                 } else {
                     XCTAssertTrue([said rangeOfString:@"wipe"].location == NSNotFound, @"%@", said);
                 }
@@ -3136,7 +3116,7 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
         [store wipe];
 
         INKSetPassphraseViewController *set = [[INKSetPassphraseViewController alloc] init];
-        set.mnemonic = kINKTestValidSeed;
+        set.mnemonic = [kINKTestValidSeed mutableCopy];
         set.isImporting = YES;
         nav = [[UINavigationController alloc] initWithRootViewController:set];
         [self setPassphrase:@"testpass123" in:nav];
@@ -3148,10 +3128,10 @@ static NSString *const kEndedWithAWalletOpen = @"ended with a wallet open";
 - (void)testSetPassphraseShowsThatItIsSavingAndKeepsTheSeedForTheBackup {
     [self withTemporaryStore:^(INKWalletStore *store) {
         INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-        vc.mnemonic = kINKTestValidSeed;
+        vc.mnemonic = [kINKTestValidSeed mutableCopy];
         vc.cachedAddress = @"4addr";
-        vc.cachedViewKey = @"vk";
-        vc.cachedSpendKey = @"sk";
+        vc.cachedViewKey = [@"vk" mutableCopy];
+        vc.cachedSpendKey = [@"sk" mutableCopy];
         vc.restoreHeight = 3123456;
         UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
         for (UIView *sub in [self allSubviewsOf:vc.view]) {
@@ -3619,8 +3599,8 @@ static NSString *const kLostCountText =
                 [alerts removeAllObjects];
                 [self answer:tag.integerValue with:passphrase on:vc];
                 XCTAssertEqual(alerts.count, (NSUInteger)1);
-                XCTAssertTrue([alerts.lastObject rangeOfString:kLostCountText].location != NSNotFound, @"%@", alerts);
-                XCTAssertTrue([alerts.lastObject rangeOfString:@"Try again in "].location != NSNotFound, @"%@", alerts);
+                XCTAssertTrue([alerts.lastObject rangeOfString:kLostCountText].length > 0, @"%@", alerts);
+                XCTAssertTrue([alerts.lastObject rangeOfString:@"Try again in "].length > 0, @"%@", alerts);
                 XCTAssertTrue([alerts.lastObject rangeOfString:@"Too many"].location == NSNotFound, @"%@", alerts);
             }
         }
@@ -3632,7 +3612,7 @@ static NSString *const kLostCountText =
         [[vc valueForKey:@"guard"] setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSinceNow:-3601]];
         [alerts removeAllObjects];
         [self answer:100 with:@"wrongpass" on:vc];
-        XCTAssertTrue([alerts.lastObject rangeOfString:@"(1/10 attempts)"].location != NSNotFound, @"%@", alerts);
+        XCTAssertTrue([alerts.lastObject rangeOfString:@"(1/10 attempts)"].length > 0, @"%@", alerts);
         XCTAssertGreaterThan(derivations(), (NSUInteger)0, @"This one is tried");
         XCTAssertEqualObjects([self walletFileOf:store], wallet);
     }];
@@ -3695,13 +3675,72 @@ static NSString *const kLostCountText =
         for (NSString *said in @[warning ?: @"", alerts.firstObject ?: @"", alerts.lastObject ?: @""]) {
             for (NSString *part in @[@"Keychain does not work", @"Nothing has been erased", @"Restart the phone",
                                      @"25 words restore the wallet on another device"]) {
-                XCTAssertTrue([said rangeOfString:part].location != NSNotFound, @"'%@' not in: %@", part, said);
+                XCTAssertTrue([said rangeOfString:part].length > 0, @"'%@' not in: %@", part, said);
             }
             for (NSString *part in @[@"free up space", @"wipe", @"incorrect", @"Restart Inkan"]) {
                 XCTAssertTrue([said rangeOfString:part].location == NSNotFound, @"'%@' in: %@", part, said);
             }
         }
         XCTAssertEqualObjects([self walletFileOf:store], wallet);
+    }];
+}
+
+// A full disk, or a counter that cannot be replaced. If that never changes, Inkan
+// refuses every passphrase, so the screens must say what is left.
+- (void)testScreensSayWhatHelpsWhenAnAttemptCannotBeRecorded {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        NSMutableArray *alerts = [self recordAlerts];
+        [store saveMnemonic:kINKTestValidSeed withPassphrase:@"testpass123"];
+        const char *dir = [[[store guardPath] stringByDeletingLastPathComponent] fileSystemRepresentation];
+        INKUnlockViewController *unlock = [[INKUnlockViewController alloc] init];
+        unlock.view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kIPhone4Width, kIPhone4Height)];
+        [unlock viewDidLoad];
+        UINavigationController *nav = nil;
+        INKSettingsViewController *settings = [self settingsScreenIn:&nav];
+        XCTAssertEqual(chmod(dir, 0500), 0);
+        NSString *warning = [self warningAfterUnlocking:unlock with:@"testpass123"]; // checks that it fits
+        UILabel *label = [unlock valueForKey:@"warningLabel"];
+        label.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:label.font.pointSize]; // as on iOS 7
+        XCTAssertLessThanOrEqual([label sizeThatFits:CGSizeMake(kIPhone4Width - 40.0, CGFLOAT_MAX)].height,
+            label.bounds.size.height);
+        [self answer:100 with:@"testpass123" on:settings];
+        [self answer:200 with:@"testpass123" on:settings];
+        XCTAssertEqual(chmod(dir, 0700), 0);
+        XCTAssertEqual(alerts.count, (NSUInteger)2);
+        for (NSString *said in @[warning ?: @"", alerts.firstObject ?: @"", alerts.lastObject ?: @""]) {
+            for (NSString *part in @[@"Not checked", @"Nothing has been erased", @"Free up space", @"restart the phone",
+                                     @"25 words restore the wallet"]) {
+                XCTAssertTrue([said rangeOfString:part].length > 0, @"'%@' not in: %@", part, said);
+            }
+            for (NSString *part in @[@"Keychain", @"wipe", @"corrupt", @"import", @"incorrect"]) {
+                XCTAssertTrue([said rangeOfString:part].location == NSNotFound, @"'%@' in: %@", part, said);
+            }
+        }
+    }];
+}
+
+// The hour passes on the screen, and ends at once if the counter can be read again.
+- (void)testTheUnlockScreenWaitsForACounterThatCannotBeRead {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [store saveMnemonic:kINKTestValidSeed withPassphrase:@"testpass123"];
+        for (int i = 0; i < 2; i++) [[self storedGuardOf:store] recordFailedAttempt];
+        const char *counter = [[store guardPath] fileSystemRepresentation];
+        XCTAssertEqual(chmod(counter, 0), 0);
+        INKUnlockViewController *unlock = [[INKUnlockViewController alloc] init];
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:unlock];
+        XCTAssertNotNil(unlock.view);
+        UILabel *countdown = [unlock valueForKey:@"countdownLabel"], *warning = [unlock valueForKey:@"warningLabel"];
+        UIButton *button = [unlock valueForKey:@"unlockButton"];
+        XCTAssertFalse(countdown.hidden);
+        XCTAssertFalse(button.enabled);
+        XCTAssertTrue([warning.text hasPrefix:@"The count of wrong passphrases is lost."], @"%@", warning.text);
+
+        XCTAssertEqual(chmod(counter, 0600), 0);
+        XCTAssertTrue([self waitUntil:^BOOL{ return button.enabled; } timeout:10.0]);
+        XCTAssertTrue(countdown.hidden);
+        XCTAssertTrue(warning.hidden);
+        XCTAssertEqual([[unlock valueForKey:@"guard"] failedAttemptCount], (NSInteger)2);
+        XCTAssertEqual(nav.topViewController, unlock);
     }];
 }
 
@@ -3862,11 +3901,212 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
         @"the dict value is an immutable NSString (issue 477)");
 }
 
+#pragma mark - Secrets are handed on and overwritten once
+
+/// The strings that wallets give out for their seed, view key and spend key, by the
+/// name of the method, until the test ends. Wallets give none that `without` names.
+- (NSMutableDictionary *)recordSecretsWithout:(NSString *)without {
+    NSMutableDictionary *given = [NSMutableDictionary dictionary];
+    for (NSString *name in @[@"mnemonic", @"secretViewKey", @"secretSpendKey"]) {
+        SEL selector = NSSelectorFromString(name);
+        Method method = class_getInstanceMethod([INKWallet class], selector);
+        NSString *(*original)(id, SEL) = (NSString *(*)(id, SEL))method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^NSString *(id me) {
+            NSString *secret = [name isEqualToString:without] ? nil : original(me, selector);
+            @synchronized(given) {
+                if (secret) given[name] = secret;
+            }
+            return secret;
+        }));
+        [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+    }
+    return given;
+}
+
+/// The strings that the store is given as the passphrase of a new wallet, until the
+/// test ends.
+- (NSMutableArray *)recordPassphrasesOfNewWallets {
+    NSMutableArray *given = [NSMutableArray array];
+    SEL selector = @selector(saveNewMnemonic:address:viewKey:spendKey:restoreHeight:backedUp:withPassphrase:);
+    Method method = class_getInstanceMethod([INKWalletStore class], selector);
+    typedef BOOL (*Save)(id, SEL, id, id, id, id, uint64_t, BOOL, id);
+    Save original = (Save)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(
+        ^BOOL(id me, id seed, id address, id view, id spend, uint64_t height, BOOL backedUp, id passphrase) {
+            XCTAssertEqualObjects(passphrase, @"testpass123");
+            [given addObject:passphrase];
+            return original(me, selector, seed, address, view, spend, height, backedUp, passphrase);
+        }));
+    [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+    return given;
+}
+
+/// Whether nothing is left in any of the strings.
+- (BOOL)areErased:(NSDictionary *)secrets {
+    @synchronized(secrets) {
+        for (NSString *name in secrets) {
+            if ([(NSString *)secrets[name] length] > 0) return NO;
+        }
+    }
+    return secrets.count > 0;
+}
+
+- (void)typePassphraseIn:(UIViewController *)vc {
+    for (UIView *sub in [self allSubviewsOf:vc.view]) {
+        if ([sub isKindOfClass:[UITextField class]]) ((UITextField *)sub).text = @"testpass123";
+    }
+}
+
+/// The screen that asks for the passphrase of a wallet that has just been made or
+/// imported.
+- (INKSetPassphraseViewController *)setPassphraseAfterImporting:(NSString *)seed in:(UINavigationController *)nav {
+    UIViewController *first = seed ? [[INKImportMnemonicViewController alloc] init]
+                                   : [[INKCreateWalletViewController alloc] init];
+    nav.viewControllers = @[first];
+    if (seed) {
+        [self enterMnemonic:seed height:@"3123456" andTapImportOn:(INKImportMnemonicViewController *)first];
+    } else {
+        XCTAssertNotNil(first.view);
+        [(INKCreateWalletViewController *)first finishGeneration];
+    }
+    XCTAssertTrue([self waitUntil:^BOOL{ return nav.viewControllers.count == 2; } timeout:30.0]);
+    XCTAssertTrue([nav.topViewController isKindOfClass:[INKSetPassphraseViewController class]]);
+    return (INKSetPassphraseViewController *)nav.topViewController;
+}
+
+- (void)testTheSecretsOfANewOrImportedWalletAreHandedOnWithoutCopiesAndErased {
+    for (NSString *seed in @[kINKTestValidSeed, @""]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            BOOL importing = seed.length > 0;
+            NSMutableDictionary *given = [self recordSecretsWithout:nil];
+            NSMutableArray *passphrases = [self recordPassphrasesOfNewWallets];
+            UINavigationController *nav = [[UINavigationController alloc] init];
+            INKSetPassphraseViewController *set = [self setPassphraseAfterImporting:importing ? seed : nil in:nav];
+            NSDictionary *secrets = [given copy];
+            NSString *words = [secrets[@"mnemonic"] copy], *spendKey = [secrets[@"secretSpendKey"] copy];
+            XCTAssertEqual(words.length > 0 && spendKey.length == 64, YES);
+            XCTAssertTrue((id)set.mnemonic == secrets[@"mnemonic"]);
+            XCTAssertTrue((id)set.cachedViewKey == secrets[@"secretViewKey"]);
+            XCTAssertTrue((id)set.cachedSpendKey == secrets[@"secretSpendKey"]);
+
+            [self typePassphraseIn:set];
+            [self tap:@"Set Passphrase" in:set];
+            XCTAssertTrue([self waitUntil:^BOOL{ return nav.topViewController != set; } timeout:30.0]);
+            XCTAssertEqualObjects([store loadMnemonicWithPassphrase:@"testpass123"], words);
+            XCTAssertEqualObjects([store loadCachedKeysWithPassphrase:@"testpass123"][@"spendKey"], spendKey);
+            XCTAssertEqualObjects(passphrases, @[@""], @"Erased after the save");
+            if (!importing) {
+                INKMnemonicBackupViewController *backup = (INKMnemonicBackupViewController *)nav.topViewController;
+                XCTAssertTrue((id)backup.mnemonic == secrets[@"mnemonic"]);
+                XCTAssertNotNil(backup.view);
+                [self tap:@"I've Written It Down" in:backup];
+                XCTAssertNil(backup.mnemonic);
+                XCTAssertNotNil(nav.topViewController.view); // starts to read the view key
+            }
+            XCTAssertTrue([self waitUntil:^BOOL{ return [self areErased:secrets]; } timeout:30.0], @"%@", seed);
+        }];
+    }
+}
+
+- (void)testLeavingTheScreensOfAWalletThatIsNotSavedErasesItsSecrets {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        NSMutableDictionary *given = [self recordSecretsWithout:nil];
+        UINavigationController *nav = [[UINavigationController alloc] init];
+        INKSetPassphraseViewController *set = [self setPassphraseAfterImporting:kINKTestValidSeed in:nav];
+        XCTAssertFalse([self areErased:given]);
+        [set viewWillDisappear:NO];
+        XCTAssertTrue([self areErased:given]);
+        XCTAssertNil(set.mnemonic);
+
+        // The screen that derived them has been left before the end.
+        [given removeAllObjects];
+        INKImportMnemonicViewController *import = [[INKImportMnemonicViewController alloc] init];
+        nav.viewControllers = @[import];
+        [self enterMnemonic:kINKTestValidSeed height:@"0" andTapImportOn:import];
+        nav.viewControllers = @[[[UIViewController alloc] init]];
+        XCTAssertTrue([self waitForImportDerivation:import]);
+        XCTAssertTrue([self waitUntil:^BOOL{ return [self areErased:given]; } timeout:5.0]);
+        XCTAssertFalse([store walletExists]);
+    }];
+}
+
+// The derivation may have to wait for another wallet's call before it reads the seed.
+- (void)testLeavingTheImportScreenLeavesTheSeedInUseAlone {
+    __block NSString *used = nil, *atTheEnd = nil;
+    SEL selector = @selector(initFromMnemonic:password:seedRejected:);
+    Method method = class_getInstanceMethod([INKWallet class], selector);
+    typedef id (*Open)(__attribute__((ns_consumed)) id, SEL, NSString *, NSString *, BOOL *) __attribute__((ns_returns_retained));
+    Open original = (Open)method_getImplementation(method);
+    dispatch_semaphore_t reached = dispatch_semaphore_create(0), left = dispatch_semaphore_create(0);
+    method_setImplementation(method, imp_implementationWithBlock(
+        ^id(__attribute__((ns_consumed)) id me, NSString *seed, NSString *password, BOOL *rejected)
+            __attribute__((ns_returns_retained)) {
+            used = seed;
+            dispatch_semaphore_signal(reached);
+            dispatch_semaphore_wait(left, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+            atTheEnd = [NSString stringWithString:seed];
+            return original(me, selector, seed, password, rejected);
+        }));
+    INKImportMnemonicViewController *import = [[INKImportMnemonicViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:import];
+    [self enterMnemonic:kINKTestValidSeed height:@"0" andTapImportOn:import];
+    XCTAssertEqual(dispatch_semaphore_wait(reached, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)), 0);
+    [import viewWillDisappear:NO];
+    nav.viewControllers = @[[[UIViewController alloc] init]];
+    dispatch_semaphore_signal(left);
+    XCTAssertTrue([self waitForImportDerivation:import]);
+    method_setImplementation(method, (IMP)original);
+    XCTAssertEqualObjects(atTheEnd, kINKTestValidSeed);
+    XCTAssertEqual(used.length, (NSUInteger)0, @"Erased by the thread that used it");
+}
+
+// monero_c takes a word by its first letters. What is stored is copied by hand one
+// day, for another wallet that may be stricter.
+- (void)testAnImportedSeedIsStoredAsWholeWords {
+    NSMutableArray *shortened = [NSMutableArray array], *misspelt = [NSMutableArray array];
+    for (NSString *word in [kINKTestValidSeed componentsSeparatedByString:@" "]) {
+        [shortened addObject:word.length > 4 ? [word substringToIndex:4] : word];
+        [misspelt addObject:[word stringByAppendingString:@"x"]];
+    }
+    INKWallet *expected = [[INKWallet alloc] initFromMnemonic:kINKTestValidSeed password:@""];
+    NSString *address = expected.primaryAddress;
+    [expected close];
+    XCTAssertEqual(address.length, (NSUInteger)95);
+    for (NSArray *typed in @[shortened, misspelt]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            UINavigationController *nav = [[UINavigationController alloc] init];
+            INKSetPassphraseViewController *set =
+                [self setPassphraseAfterImporting:[typed componentsJoinedByString:@" "] in:nav];
+            XCTAssertEqualObjects(set.cachedAddress, address, @"The wallet of the seed as typed");
+            [self typePassphraseIn:set];
+            [self tap:@"Set Passphrase" in:set];
+            XCTAssertTrue([self waitUntil:^BOOL{ return nav.topViewController != set; } timeout:30.0]);
+            NSString *stored = [store loadMnemonicWithPassphrase:@"testpass123"];
+            XCTAssertEqualObjects(stored, kINKTestValidSeed);
+            INKWallet *wallet = [[INKWallet alloc] initFromMnemonic:stored password:@""];
+            XCTAssertEqualObjects(wallet.primaryAddress, address);
+            [wallet close];
+        }];
+    }
+}
+
+- (void)testAWalletWithoutItsWordsIsNotImported {
+    NSMutableDictionary *given = [self recordSecretsWithout:@"mnemonic"];
+    INKImportMnemonicViewController *import = [[INKImportMnemonicViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:import];
+    [self enterMnemonic:kINKTestValidSeed height:@"0" andTapImportOn:import];
+    XCTAssertTrue([self waitForImportDerivation:import]);
+    XCTAssertEqual(nav.viewControllers.count, (NSUInteger)1);
+    NSString *error = [self visibleErrorLabelIn:import].text;
+    XCTAssertTrue([error hasPrefix:@"Could not open the wallet."], @"%@", error);
+    XCTAssertTrue([self areErased:given]);
+}
+
 #pragma mark - Mnemonic backup wording
 
 - (void)testMnemonicBackupTellsUserToWriteDown25Words {
     INKMnemonicBackupViewController *vc = [[INKMnemonicBackupViewController alloc] init];
-    vc.mnemonic = kINKTestValidSeed;
+    vc.mnemonic = [kINKTestValidSeed mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
 
@@ -3901,10 +4141,10 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
 
 - (void)testSetPassphraseNilsMnemonicOnDisappear {
     INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-    vc.mnemonic = @"test mnemonic words for security";
+    vc.mnemonic = [@"test mnemonic words for security" mutableCopy];
     vc.cachedAddress = @"4TestAddr";
-    vc.cachedViewKey = @"abc";
-    vc.cachedSpendKey = @"def";
+    vc.cachedViewKey = [@"abc" mutableCopy];
+    vc.cachedSpendKey = [@"def" mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
     XCTAssertNotNil(vc.mnemonic);
@@ -3918,7 +4158,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
 
 - (void)testMnemonicBackupNilsMnemonicOnDisappear {
     INKMnemonicBackupViewController *vc = [[INKMnemonicBackupViewController alloc] init];
-    vc.mnemonic = @"test mnemonic words";
+    vc.mnemonic = [@"test mnemonic words" mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
 
@@ -3926,58 +4166,30 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     XCTAssertNil(vc.mnemonic, @"Mnemonic should be cleared on disappear");
 }
 
-- (void)testMnemonicBackupZeroesBackingBytesOnDisappear {
+- (void)testMnemonicBackupOverwritesTheSeedOnDisappear {
     INKMnemonicBackupViewController *vc = [[INKMnemonicBackupViewController alloc] init];
-    vc.mnemonic = @"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-    [vc loadView];
-    [vc viewDidLoad];
-
-    // Grab a pointer to the backing data before it is cleared
-    NSMutableData *backing = [vc valueForKey:@"mnemonicData"];
-    XCTAssertNotNil(backing, @"Backing data must exist before clear");
-    NSUInteger len = backing.length;
-    XCTAssertTrue(len > 0, @"Backing data must be non-empty");
-
-    // Keep a reference so ARC doesn't dealloc the buffer
-    NSMutableData *ref = backing;
-
+    NSMutableString *seed = [kINKTestValidSeed mutableCopy];
+    vc.mnemonic = seed;
+    XCTAssertNotNil(vc.view);
+    XCTAssertEqualObjects(seed, kINKTestValidSeed);
     [vc viewWillDisappear:NO];
-
-    // The mnemonic getter must return nil
-    XCTAssertNil(vc.mnemonic, @"Mnemonic should be nil after disappear");
-
-    // The backing bytes must be zeroed (not just released)
-    const uint8_t *bytes = (const uint8_t *)ref.bytes;
-    BOOL allZero = YES;
-    for (NSUInteger i = 0; i < len; i++) {
-        if (bytes[i] != 0) { allZero = NO; break; }
-    }
-    XCTAssertTrue(allZero, @"Backing mnemonic bytes must be zeroed, not just nil'd");
+    XCTAssertEqual(seed.length, (NSUInteger)0);
+    XCTAssertNil(vc.mnemonic);
 }
 
-- (void)testMnemonicBackupDoneTappedZeroesLocalCopy {
+- (void)testMnemonicBackupHandsTheSeedOnWhenTheUserIsDone {
     INKMnemonicBackupViewController *vc = [[INKMnemonicBackupViewController alloc] init];
-    vc.mnemonic = @"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-    UINavigationController *nav __attribute__((unused)) =
-        [[UINavigationController alloc] initWithRootViewController:vc];
-    [vc loadView];
-    [vc viewDidLoad];
-
-    // Grab the backing data before doneTapped
-    NSMutableData *backing = [vc valueForKey:@"mnemonicData"];
-    XCTAssertNotNil(backing);
-    NSUInteger len = backing.length;
-    NSMutableData *ref = backing;
-
+    NSMutableString *seed = [kINKTestValidSeed mutableCopy];
+    vc.mnemonic = seed;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    XCTAssertNotNil(vc.view);
     [vc performSelector:@selector(doneTapped)];
-
-    // After doneTapped, local backing bytes must be zeroed
-    const uint8_t *bytes = (const uint8_t *)ref.bytes;
-    BOOL allZero = YES;
-    for (NSUInteger i = 0; i < len; i++) {
-        if (bytes[i] != 0) { allZero = NO; break; }
-    }
-    XCTAssertTrue(allZero, @"Local mnemonic bytes must be zeroed after handing off to next VC");
+    INKExportViewKeyViewController *next = (INKExportViewKeyViewController *)nav.topViewController;
+    XCTAssertTrue([next isKindOfClass:[INKExportViewKeyViewController class]]);
+    [vc viewWillDisappear:NO];
+    XCTAssertTrue(next.mnemonic == seed);
+    XCTAssertEqualObjects(seed, kINKTestValidSeed);
+    XCTAssertNil(vc.mnemonic);
 }
 
 #pragma mark - Security: Same passphrase check (Finding 4)
@@ -4047,7 +4259,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
 
 - (void)testSetPassphraseRejectsShortPassphrase {
     INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-    vc.mnemonic = @"test mnemonic words";
+    vc.mnemonic = [@"test mnemonic words" mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
 
@@ -4109,25 +4321,25 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
 
 #pragma mark - Security: Clipboard clearing (Finding 7)
 
-- (void)testClipboardClearedOnBackground {
-    // Set the flag to simulate Inkan having copied to the clipboard.
-    [INKAppDelegate setDidCopyToClipboard];
-    [UIPasteboard generalPasteboard].string = @"4TestMoneroAddress";
-
-    INKAppDelegate *appDel = [[INKAppDelegate alloc] init];
-    appDel.window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
-    appDel.navigationController = [[UINavigationController alloc] init];
-    [appDel applicationDidEnterBackground:[UIApplication sharedApplication]];
-
-    NSString *clipString = [UIPasteboard generalPasteboard].string;
-    XCTAssertTrue(clipString == nil || clipString.length == 0,
-        @"Clipboard should be cleared when Inkan copied and enters background");
-    XCTAssertFalse([INKAppDelegate didCopyToClipboard],
-        @"Flag should be reset after clearing clipboard");
+// Any program on the phone can read the pasteboard, and replace what is in it
+// between copying and pasting. An address leaves the phone as a QR code.
+- (void)testTheAddressScreenCopiesNothing {
+    INKSettingsViewController *vc = [[INKSettingsViewController alloc] init];
+    vc.walletAddress = @"4TestMoneroAddress";
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    XCTAssertNotNil(vc.view);
+    [self selectRow:0 of:vc];
+    UIViewController *shown = nav.viewControllers.lastObject;
+    XCTAssertNotEqual(shown, vc);
+    XCTAssertNotNil([self labelIn:shown containing:@"4TestMoneroAddress"]);
+    for (UIView *view in [self allSubviewsOf:shown.view]) {
+        XCTAssertEqual(view.gestureRecognizers.count, (NSUInteger)0, @"%@", view);
+        if (![view isKindOfClass:[UILabel class]]) continue;
+        XCTAssertEqual([((UILabel *)view).text rangeOfString:@"copy"].location, (NSUInteger)NSNotFound);
+    }
 }
 
 - (void)testClipboardNotClearedWhenInkanDidNotCopy {
-    // Put something on the clipboard WITHOUT setting the Inkan copy flag.
     [UIPasteboard generalPasteboard].string = @"SomeOtherAppContent";
 
     INKAppDelegate *appDel = [[INKAppDelegate alloc] init];
@@ -4159,7 +4371,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
 
 - (void)testSetPassphraseClearsFieldsOnDisappear {
     INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-    vc.mnemonic = @"test words";
+    vc.mnemonic = [@"test words" mutableCopy];
     [vc loadView];
     [vc viewDidLoad];
 
@@ -4272,6 +4484,8 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     __block UIImage *image = nil;
     XCTAssertTrue([self waitUntil:^BOOL{
         for (UIView *sub in [self allSubviewsOf:vc.view]) {
+            // The spinner that is there before the code draws itself with one too.
+            if ([sub.superview isKindOfClass:[UIActivityIndicatorView class]]) continue;
             if ([sub isKindOfClass:[UIImageView class]] && ((UIImageView *)sub).image) {
                 image = ((UIImageView *)sub).image;
             }
@@ -4362,7 +4576,6 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
             XCTAssertFalse([sub isKindOfClass:[UIActivityIndicatorView class]],
                 @"'%@' must not start key derivation", height);
         }
-        XCTAssertNil([vc valueForKey:@"validatedMnemonic"], @"No second copy of the seed");
         XCTAssertEqual(nav.viewControllers.count, (NSUInteger)1);
     }
 }
@@ -4516,7 +4729,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     UILabel *error = [self visibleErrorLabelIn:vc];
     XCTAssertNotNil(error.text, @"The screen must say that it has no key");
     for (NSString *part in @[@"no QR code", @"has not been changed", @"Restart Inkan"]) {
-        XCTAssertTrue([error.text rangeOfString:part].location != NSNotFound, @"'%@' not in: %@", part, error.text);
+        XCTAssertTrue([error.text rangeOfString:part].length > 0, @"'%@' not in: %@", part, error.text);
     }
     XCTAssertTrue([error.text rangeOfString:@"space"].location == NSNotFound,
         @"Opening a wallet writes nothing: %@", error.text);
@@ -4554,7 +4767,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
 - (void)testPairingANewWalletShowsAnErrorWhenItCannotBeOpened {
     [self makeMoneroFailToOpen];
     INKMnemonicBackupViewController *backup = [[INKMnemonicBackupViewController alloc] init];
-    backup.mnemonic = kINKTestValidSeed;
+    backup.mnemonic = [kINKTestValidSeed mutableCopy];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:backup];
     [self showInWindow:nav];
 
@@ -5213,8 +5426,8 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
 }
 
-- (void)testShowReadOnlyMnemonicTimerClearsLabel {
-    // The 60-second timer should clear the mnemonic label when it fires.
+// What leaving the words and going to the background do. The next test has the timer.
+- (void)testClearingTheMnemonicDisplayEmptiesTheLabel {
     INKSettingsViewController *vc = [[INKSettingsViewController alloc] init];
     vc.walletAddress = @"4test";
     UINavigationController *nav __attribute__((unused)) =
@@ -5231,13 +5444,12 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     UILabel *mnemonicLabel = (UILabel *)[mnemonicVC.view viewWithTag:481];
     XCTAssertNotNil(mnemonicLabel, @"Mnemonic label must exist");
     XCTAssertTrue(mnemonicLabel.text.length > 0,
-        @"Mnemonic label should have text before timer fires");
+        @"Mnemonic label should have text before it is cleared");
 
-    // Simulate the timer firing by calling the clear method directly
     [vc performSelector:@selector(clearMnemonicDisplay)];
 
     XCTAssertTrue(mnemonicLabel.text.length == 0 || mnemonicLabel.text == nil,
-        @"Mnemonic label should be cleared after timer fires");
+        @"Mnemonic label should be cleared");
 }
 
 - (void)testShowReadOnlyMnemonicAutoClearTimerFiringClearsLabel {
@@ -5297,8 +5509,26 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
 // it nor Settings holds one any more; the pairing screen reads the key from
 // the wallet and erases it.
 - (void)testMainAndSettingsHoldNoViewKey {
-    XCTAssertFalse([INKMainViewController instancesRespondToSelector:NSSelectorFromString(@"viewKey")]);
-    XCTAssertFalse([INKSettingsViewController instancesRespondToSelector:NSSelectorFromString(@"viewKey")]);
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [self saveACompleteWalletIn:store];
+        UINavigationController *nav = [[UINavigationController alloc] init];
+        INKMainViewController *main = [self unlockWith:@"oldpass12" in:nav];
+        XCTAssertNotNil(main);
+        [self tap:@"Settings" in:main];
+        INKSettingsViewController *settings = nav.viewControllers.lastObject;
+        XCTAssertEqual([settings class], [INKSettingsViewController class]);
+        XCTAssertNotNil(settings.view);
+        NSString *viewKey = main.wallet.secretViewKey, *spendKey = main.wallet.secretSpendKey;
+        XCTAssertGreaterThan(viewKey.length, (NSUInteger)0);
+        for (UIViewController *vc in nav.viewControllers) {
+            NSArray *strings = [self stringsKeptBy:vc];
+            for (NSString *secret in @[viewKey, spendKey, kINKTestValidSeed, @"oldpass12"]) {
+                XCTAssertFalse([strings containsObject:secret], @"%@", [vc class]);
+            }
+        }
+        XCTAssertTrue([[self stringsKeptBy:main] containsObject:main.walletAddress], @"The search finds strings");
+        [main.wallet close];
+    }];
 }
 
 - (void)testPairingErasesTheViewKeyItRead {
@@ -5338,7 +5568,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     NSMutableArray *words = [NSMutableArray array];
     for (NSUInteger i = 0; i < 25; i++) [words addObject:longest[i % longest.count]];
     INKMnemonicBackupViewController *vc = [[INKMnemonicBackupViewController alloc] init];
-    vc.mnemonic = [words componentsJoinedByString:@" "];
+    vc.mnemonic = [[words componentsJoinedByString:@" "] mutableCopy];
     [self onIPhone4:vc];
 
     NSMutableArray *shown = [NSMutableArray array];
@@ -5442,6 +5672,32 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     XCTAssertFalse([self staysAwake], @"An unlock screen replaces them");
 }
 
+// Neither may end what the other still needs.
+- (void)testReadingAndWorkingKeepTheScreenOnSeparately {
+    NSObject *one = [[NSObject alloc] init];
+    [INKScreenAwake startReadingFor:one];
+    XCTAssertTrue([self staysAwake]);
+    XCTAssertFalse([INKScreenAwake isAwake]);
+    XCTAssertEqualWithAccuracy([[INKScreenAwake timer].fireDate timeIntervalSinceNow], 600.0, 5.0);
+    [INKScreenAwake startFor:one];
+    [INKScreenAwake stopReadingFor:one];
+    XCTAssertTrue([self staysAwake]);
+    XCTAssertTrue([INKScreenAwake isAwake]);
+    [INKScreenAwake startReadingFor:one];
+    [INKScreenAwake stopFor:one];
+    XCTAssertTrue([self staysAwake]);
+    XCTAssertFalse([INKScreenAwake isAwake]);
+    [INKScreenAwake stopReadingFor:one];
+    XCTAssertFalse([self staysAwake]);
+    XCTAssertNil([INKScreenAwake timer]);
+
+    [INKScreenAwake startReadingFor:one];
+    [[INKScreenAwake timer] fire];
+    XCTAssertFalse([self staysAwake]);
+    [INKScreenAwake stopReadingFor:one];
+    XCTAssertFalse([self staysAwake]);
+}
+
 - (void)testScreensThatTakeLongToReadOrScanKeepTheScreenOn {
     for (NSString *name in @[@"INKMnemonicBackupViewController", @"INKExportViewKeyViewController",
             @"INKScanTransactionViewController", @"INKImportOutputsViewController",
@@ -5460,6 +5716,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
         for (NSString *passphrase in @[@"wrongpass", @"testpass123"]) {
             INKUnlockViewController *unlock = [[INKUnlockViewController alloc] init];
             UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:unlock];
+            XCTAssertNotNil(unlock.view); // makes the field
             [[unlock valueForKey:@"_passphraseField"] setText:passphrase];
             XCTAssertFalse([self staysAwake]);
             [self tap:@"Unlock" in:unlock];
@@ -5499,7 +5756,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     [self withTemporaryStore:^(INKWalletStore *store) {
         for (NSNumber *importing in @[@YES, @NO]) {
             INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-            vc.mnemonic = kINKTestValidSeed;
+            vc.mnemonic = [kINKTestValidSeed mutableCopy];
             vc.isImporting = importing.boolValue;
             UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
             for (UIView *sub in [self allSubviewsOf:vc.view]) {
@@ -5509,11 +5766,13 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
             [self tap:@"Set Passphrase" in:vc];
             XCTAssertTrue([self waitUntil:^BOOL{ return nav.topViewController != vc; } timeout:30.0]);
             XCTAssertEqual([self backupIsUnconfirmed], !importing.boolValue);
-            if (importing.boolValue) continue;
+            if (importing.boolValue) {
+                XCTAssertTrue([store wipe]);
+                continue;
+            }
             [self tap:@"I've Written It Down" in:nav.topViewController];
             XCTAssertFalse([self backupIsUnconfirmed]);
         }
-        (void)store;
     }];
 }
 
@@ -5560,6 +5819,1012 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     }];
 }
 
+/// Sets the passphrase of a wallet that has just been made or imported, up to the
+/// end of the save.
+- (INKSetPassphraseViewController *)saveANewWallet:(BOOL)importing {
+    INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
+    vc.mnemonic = [kINKTestValidSeed mutableCopy];
+    vc.isImporting = importing;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    for (UIView *sub in [self allSubviewsOf:vc.view]) {
+        if ([sub isKindOfClass:[UITextField class]]) ((UITextField *)sub).text = @"testpass123";
+    }
+    [self tap:@"Set Passphrase" in:vc];
+    XCTAssertTrue([self waitUntil:^BOOL{
+        return nav.topViewController != vc || [self visibleErrorLabelIn:vc] != nil;
+    } timeout:30.0]);
+    return vc;
+}
+
+/// Calls `block` at the beginning of each save, until the test ends. If it returns
+/// NO, the save fails.
+- (void)beforeEachSave:(BOOL (^)(void))block {
+    SEL selector = @selector(saveMnemonic:address:viewKey:spendKey:restoreHeight:withPassphrase:);
+    Method method = class_getInstanceMethod([INKWalletStore class], selector);
+    typedef BOOL (*Save)(id, SEL, id, id, id, id, uint64_t, id);
+    Save original = (Save)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(
+        ^BOOL(id me, id seed, id address, id view, id spend, uint64_t height, id passphrase) {
+            return block() && original(me, selector, seed, address, view, spend, height, passphrase);
+        }));
+    [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+}
+
+// If the app ends just after the save, the next unlock must still ask.
+- (void)testTheReminderIsStoredBeforeANewWalletIs {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        __block BOOL unconfirmed = NO, works = NO;
+        [self beforeEachSave:^BOOL{
+            unconfirmed = [self backupIsUnconfirmed];
+            return works;
+        }];
+        for (NSNumber *importing in @[@NO, @YES]) {
+            for (int i = 0; i < 2; i++) {
+                works = (i == 1);
+                unconfirmed = importing.boolValue;
+                INKSetPassphraseViewController *vc = [self saveANewWallet:importing.boolValue];
+                XCTAssertEqual(unconfirmed, !importing.boolValue, @"importing %@", importing);
+                XCTAssertEqual([self visibleErrorLabelIn:vc] == nil, works);
+                XCTAssertEqual([self backupIsUnconfirmed], works && !importing.boolValue,
+                    @"importing %@, works %d", importing, works);
+                XCTAssertTrue([store wipe]);
+            }
+        }
+    }];
+}
+
+- (void)setTheFlagsOfAWallet {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setBool:YES forKey:INKCakeConnectedKey];
+    [defaults setObject:[NSDate date] forKey:INKLastSyncedTimestampKey];
+    [defaults setBool:YES forKey:INKBackupUnconfirmedKey];
+}
+
+- (NSUInteger)flagsOfAWallet {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    return (NSUInteger)[defaults boolForKey:INKCakeConnectedKey] + ([defaults objectForKey:INKLastSyncedTimestampKey] != nil)
+        + [defaults boolForKey:INKBackupUnconfirmedKey];
+}
+
+// iOS stopped the app after the wallet file was gone. The next wallet is not paired
+// just because the last one was.
+- (void)testTheFlagsOfAWalletGoWithIt {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        NSString *directory = [[store guardPath] stringByDeletingLastPathComponent];
+        [store saveMnemonic:kINKTestValidSeed withPassphrase:@"testpass123"];
+        [self setTheFlagsOfAWallet];
+        (void)[[INKWalletStore alloc] initWithDirectory:directory];
+        XCTAssertEqual([self flagsOfAWallet], (NSUInteger)3, @"There is a wallet");
+        const char *folder = [directory fileSystemRepresentation];
+        XCTAssertEqual(chmod(folder, 0), 0);
+        (void)[[INKWalletStore alloc] initWithDirectory:directory];
+        XCTAssertEqual(chmod(folder, 0700), 0);
+        XCTAssertEqual([self flagsOfAWallet], (NSUInteger)3, @"There may be one");
+
+        XCTAssertEqual(unlink([[self walletFilePathOf:store] fileSystemRepresentation]), 0);
+        (void)[[INKWalletStore alloc] initWithDirectory:directory];
+        XCTAssertEqual([self flagsOfAWallet], (NSUInteger)0);
+
+        // Whatever may have set them since
+        [self setTheFlagsOfAWallet];
+        (void)[self saveANewWallet:YES];
+        XCTAssertTrue([store walletExists]);
+        XCTAssertEqual([self flagsOfAWallet], (NSUInteger)0);
+    }];
+}
+
+#pragma mark - A wallet that is there already
+
+- (void)testANewWalletDoesNotReplaceOneThatIsThere {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [store saveMnemonic:@"the words of another wallet" withPassphrase:@"otherpass"];
+        NSData *file = [self walletFileOf:store];
+        for (NSNumber *importing in @[@NO, @YES]) {
+            INKSetPassphraseViewController *vc = [self saveANewWallet:importing.boolValue];
+            UILabel *error = [self visibleErrorLabelIn:vc];
+            XCTAssertEqualObjects(error.text, @"There is a wallet on this phone already. It has not been changed. Restart Inkan.");
+            XCTAssertLessThanOrEqual([error sizeThatFits:CGSizeMake(kIPhone4Width - 40.0, CGFLOAT_MAX)].height, error.bounds.size.height);
+            XCTAssertEqualObjects([self walletFileOf:store], file);
+            XCTAssertFalse([self backupIsUnconfirmed]);
+        }
+    }];
+}
+
+// Somebody with a copy of the files can try passphrases without the delays.
+- (void)testTheSetPassphraseScreenAdvisesRandomWords {
+    UIViewController *vc = [self onIPhone4:[[INKSetPassphraseViewController alloc] init]];
+    [self assertLayoutFitsIPhone4:vc name:@"Set Passphrase"];
+    UILabel *label = [self labelIn:vc containing:@"random words"];
+    XCTAssertEqualObjects(label.text, @"Use at least 8 characters. Five or more random words are much harder to guess.");
+    XCTAssertLessThanOrEqual([label sizeThatFits:CGSizeMake(label.bounds.size.width, CGFLOAT_MAX)].height, label.bounds.size.height);
+    XCTAssertLessThanOrEqual(CGRectGetMaxY(label.frame), kIPhone4Height - kNavBarHeight - kStatusBarHeight);
+    for (UIView *other in label.superview.subviews) {
+        if (other == label || other.hidden || INKIsScrollIndicator(other)) continue;
+        XCTAssertFalse(CGRectIntersectsRect(other.frame, label.frame), @"%@", other);
+    }
+}
+
+#pragma mark - A wipe that fails
+
+- (void)setFlags:(unsigned int)flags ofTheWalletFileOf:(INKWalletStore *)store {
+    XCTAssertEqual(chflags([[self walletFilePathOf:store] fileSystemRepresentation], flags), 0);
+}
+
+- (void)testTheUnlockScreenSaysIfTheWalletCannotBeErased {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        NSMutableArray *alerts = [self recordAlerts];
+        [store saveMnemonic:kINKTestValidSeed address:@"4addr" viewKey:@"vk" spendKey:@"sk"
+              restoreHeight:7 withPassphrase:@"testpass123"];
+        INKBruteForceGuard *guard = [self storedGuardOf:store];
+        for (int i = 0; i < 9; i++) [guard recordFailedAttempt];
+        [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:0]];
+        [self setFlags:UF_IMMUTABLE ofTheWalletFileOf:store];
+        [self setTheFlagsOfAWallet];
+
+        INKUnlockViewController *vc = [[INKUnlockViewController alloc] init];
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+        NSString *said = @"The wallet could not be erased. Its files, or some of them, are still on this phone. "
+                         @"Restart the phone, then try again.";
+        // The right passphrase comes too late: the wipe is due.
+        for (NSString *passphrase in @[@"wrongpass", @"testpass123"]) {
+            XCTAssertEqualObjects([self warningAfterUnlocking:vc with:passphrase], said);
+            XCTAssertEqual(nav.topViewController, vc);
+            XCTAssertEqualObjects(alerts, @[]);
+            XCTAssertTrue([[self storedGuardOf:store] shouldWipe]);
+            XCTAssertEqual([self flagsOfAWallet], (NSUInteger)3);
+        }
+        INKUnlockViewController *next = [[INKUnlockViewController alloc] init];
+        XCTAssertNotNil(next.view);
+        XCTAssertEqualObjects([[next valueForKey:@"warningLabel"] text], said, @"Tried again at the next start");
+
+        [self setFlags:0 ofTheWalletFileOf:store];
+        ((UITextField *)[vc valueForKey:@"passphraseField"]).text = @"testpass123";
+        [self tap:@"Unlock" in:vc];
+        XCTAssertTrue([self waitUntil:^BOOL{ return ![store walletExists]; } timeout:30.0]);
+        XCTAssertTrue([self waitUntil:^BOOL{ return [alerts.lastObject hasPrefix:@"Wallet Wiped"]; } timeout:5.0]);
+        XCTAssertEqual([self flagsOfAWallet], (NSUInteger)0);
+    }];
+}
+
+- (void)testSettingsSaysIfTheWalletCannotBeErased {
+    for (NSNumber *tag in @[@300, @100, @200]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            NSMutableArray *alerts = [self recordAlerts];
+            [store saveMnemonic:kINKTestValidSeed address:@"4addr" viewKey:@"vk" spendKey:@"sk"
+                  restoreHeight:7 withPassphrase:@"testpass123"];
+            INKBruteForceGuard *guard = [self storedGuardOf:store];
+            NSInteger count = tag.integerValue == 300 ? 2 : 9;
+            for (int i = 0; i < count; i++) [guard recordFailedAttempt];
+            [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:0]];
+            [self setFlags:UF_IMMUTABLE ofTheWalletFileOf:store];
+            [self setTheFlagsOfAWallet];
+            UINavigationController *nav = nil;
+            INKSettingsViewController *vc = [self settingsScreenIn:&nav];
+            if (tag.integerValue == 300) [vc performWipe]; else [self answer:tag.integerValue with:@"wrongpass" on:vc];
+            XCTAssertEqualObjects(alerts, (@[@"Wallet Not Erased: The wallet could not be erased. Its files, or some of them, "
+                @"are still on this phone. Restart the phone, then try again."]), @"%@", tag);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+            XCTAssertEqual(nav.topViewController, vc, @"%@", tag);
+            XCTAssertEqual([[self storedGuardOf:store] failedAttemptCount], tag.integerValue == 300 ? 2 : 10, @"%@", tag);
+            XCTAssertEqual([self flagsOfAWallet], (NSUInteger)3, @"%@", tag);
+
+            [self setFlags:0 ofTheWalletFileOf:store];
+            [vc performWipe];
+            XCTAssertFalse([store walletExists]);
+            XCTAssertTrue([self waitUntil:^BOOL{
+                return [nav.topViewController isKindOfClass:[INKWelcomeViewController class]];
+            } timeout:5.0], @"%@", tag);
+        }];
+    }
+}
+
+- (void)setFlags:(unsigned int)flags ofTheKeysFileOf:(INKWalletStore *)store {
+    NSString *path = [[[store guardPath] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"keys.enc"];
+    XCTAssertEqual(chflags([path fileSystemRepresentation], flags), 0);
+}
+
+static NSString *const kNotErased = @"The wallet could not be erased. Its files, or some of them, are still on this phone. "
+                                    @"Restart the phone, then try again.";
+
+// What an earlier wipe has left may hold the old wallet's keys, so nothing is saved
+// beside it. Storage has nothing to do with it.
+- (void)testSavingANewWalletSaysThatTheOldOneIsNotErased {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [store saveMnemonic:kINKTestValidSeed address:@"4addr" viewKey:@"vk" spendKey:@"sk"
+              restoreHeight:7 withPassphrase:@"testpass123"];
+        [self setFlags:UF_IMMUTABLE ofTheKeysFileOf:store];
+        XCTAssertFalse([store wipe], @"Precondition");
+        for (NSNumber *importing in @[@NO, @YES]) {
+            INKSetPassphraseViewController *vc = [self saveANewWallet:importing.boolValue];
+            UILabel *error = [self visibleErrorLabelIn:vc];
+            XCTAssertEqualObjects(error.text, kNotErased);
+            XCTAssertFalse([store walletExists]);
+            for (UIFont *font in @[error.font, [UIFont fontWithName:@"HelveticaNeue" size:error.font.pointSize]]) {
+                error.font = font;
+                XCTAssertLessThanOrEqual([error sizeThatFits:CGSizeMake(kIPhone4Width - 40.0, CGFLOAT_MAX)].height,
+                    error.bounds.size.height, @"%@", font);
+            }
+            XCTAssertLessThanOrEqual(CGRectGetMaxY(error.frame), CGRectGetMinY([[vc valueForKey:@"setButton"] frame]));
+        }
+        [self setFlags:0 ofTheKeysFileOf:store];
+        XCTAssertNil([self visibleErrorLabelIn:[self saveANewWallet:YES]]);
+        XCTAssertTrue([store walletExists]);
+    }];
+}
+
+// Then only the keys are left, and there is no wallet file for a passphrase to be
+// checked with.
+- (void)testAPassphraseTriesAnUnfinishedWipeAgain {
+    for (NSNumber *due in @[@YES, @NO]) { // after ten wrong ones, or because the user asked for it
+        [self withADamagedWallet:^(INKWalletStore *store, INKUnlockViewController *vc, UINavigationController *nav,
+                                   UIButton *button, NSMutableArray *alerts) {
+            (void)button;
+            INKBruteForceGuard *guard = [self storedGuardOf:store];
+            for (int i = 0; i < (due.boolValue ? 9 : 2); i++) [guard recordFailedAttempt];
+            [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:0]];
+            [self setFlags:UF_IMMUTABLE ofTheKeysFileOf:store];
+            if (due.boolValue) {
+                XCTAssertEqualObjects([self warningAfterUnlocking:vc with:@"wrongpass"], kNotErased);
+            } else {
+                [self warningAfterUnlocking:vc with:@"testpass123"];
+                [self tap:@"Wipe and import again" in:vc];
+                [((UIAlertView *)alerts.lastObject).delegate alertView:alerts.lastObject clickedButtonAtIndex:1];
+                XCTAssertEqualObjects([[vc valueForKey:@"warningLabel"] text], kNotErased);
+            }
+            XCTAssertFalse([store walletExists], @"Precondition");
+            NSUInteger shown = alerts.count;
+            for (int i = 0; i < 2; i++) {
+                XCTAssertEqualObjects([self warningAfterUnlocking:vc with:@"testpass123"], kNotErased, @"due: %@", due);
+                XCTAssertEqual(nav.topViewController, vc);
+            }
+            XCTAssertEqual(alerts.count, shown);
+            XCTAssertEqual([[self storedGuardOf:store] shouldWipe], due.boolValue);
+
+            [self setFlags:0 ofTheKeysFileOf:store];
+            ((UITextField *)[vc valueForKey:@"passphraseField"]).text = @"testpass123";
+            [self tap:@"Unlock" in:vc];
+            XCTAssertTrue([self waitUntil:^BOOL{ return ![store wipeIsUnfinished]; } timeout:30.0]);
+            [self waitUntil:^BOOL{ return NO; } timeout:0.2];
+            if (due.boolValue) {
+                XCTAssertEqualObjects([alerts.lastObject title], @"Wallet Wiped");
+                [((UIAlertView *)alerts.lastObject).delegate alertView:alerts.lastObject clickedButtonAtIndex:0];
+            } else {
+                XCTAssertEqual(alerts.count, shown, @"Nothing about too many attempts");
+            }
+            XCTAssertTrue([nav.topViewController isKindOfClass:[INKWelcomeViewController class]]);
+            XCTAssertEqual([[self storedGuardOf:store] failedAttemptCount], (NSInteger)0, @"For the next wallet");
+        }];
+    }
+}
+
+// Without wallet.enc the app starts with this screen, and nothing else would tell that
+// the encrypted keys are still there.
+- (void)testTheWelcomeScreenSaysIfAWipeIsUnfinished {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [store saveMnemonic:kINKTestValidSeed address:@"4addr" viewKey:@"vk" spendKey:@"sk"
+              restoreHeight:7 withPassphrase:@"testpass123"];
+        XCTAssertFalse([store wipeIsUnfinished]);
+        [self setFlags:UF_IMMUTABLE ofTheKeysFileOf:store];
+        XCTAssertFalse([store wipe]);
+        store = [self startAgainWithTheFilesOf:store];
+        XCTAssertFalse([store walletExists], @"Precondition");
+        XCTAssertTrue([store wipeIsUnfinished]);
+
+        UIViewController *vc = [self onIPhone4:[[INKWelcomeViewController alloc] init]];
+        [self assertLayoutFitsIPhone4:vc name:@"Welcome after a failed wipe"];
+        UILabel *label = [self labelIn:vc containing:@"could not be erased"];
+        XCTAssertEqualObjects(label.text, kNotErased);
+        XCTAssertLessThanOrEqual([label sizeThatFits:CGSizeMake(label.bounds.size.width, CGFLOAT_MAX)].height,
+            label.bounds.size.height);
+        for (UIView *other in label.superview.subviews) {
+            if (other != label && !other.hidden && !INKIsScrollIndicator(other)) XCTAssertFalse(CGRectIntersectsRect(other.frame, label.frame), @"%@", other);
+        }
+
+        [self setFlags:0 ofTheKeysFileOf:store];
+        store = [self startAgainWithTheFilesOf:store];
+        XCTAssertFalse([store wipeIsUnfinished], @"The start has finished it");
+        vc = [self onIPhone4:[[INKWelcomeViewController alloc] init]];
+        XCTAssertNil([self labelIn:vc containing:@"could not be erased"]);
+        XCTAssertNotNil([self labelIn:vc containing:@"Air-gapped Monero signer"]);
+    }];
+}
+
+#pragma mark - Wipe and import again
+
+- (void)withADamagedWallet:(void (^)(INKWalletStore *store, INKUnlockViewController *vc, UINavigationController *nav,
+                                     UIButton *button, NSMutableArray *alerts))body {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        NSMutableArray *alerts = [self recordAlertViews];
+        [store saveMnemonic:kINKTestValidSeed address:@"4addr" viewKey:@"vk" spendKey:@"sk"
+              restoreHeight:7 withPassphrase:@"testpass123"];
+        [self damageTheWalletFileOf:store];
+        INKUnlockViewController *vc = [[INKUnlockViewController alloc] init];
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+        XCTAssertNotNil(vc.view);
+        body(store, vc, nav, [self buttonTitled:@"Wipe and import again" in:vc], alerts);
+    }];
+}
+
+- (void)testAWipeIsOfferedOnlyForADamagedWalletAndTheRightPassphrase {
+    [self withADamagedWallet:^(INKWalletStore *store, INKUnlockViewController *vc, UINavigationController *nav,
+                               UIButton *button, NSMutableArray *alerts) {
+        XCTAssertNotNil(button);
+        XCTAssertTrue(button.hidden);
+        [self warningAfterUnlocking:vc with:@"wrongpass"];
+        XCTAssertTrue(button.hidden, @"Not for somebody who does not know the passphrase");
+        [self warningAfterUnlocking:vc with:@"testpass123"];
+        XCTAssertFalse(button.hidden);
+        [self assertLayoutFitsIPhone4:vc name:@"Unlock with a damaged wallet"];
+        for (UIView *other in button.superview.subviews) {
+            if (other == button || other.hidden || INKIsScrollIndicator(other)) continue;
+            XCTAssertFalse(CGRectIntersectsRect(other.frame, button.frame), @"Overlaps %@", other);
+        }
+        // Another try takes it away again.
+        ((UITextField *)[vc valueForKey:@"passphraseField"]).text = @"wrongpass";
+        [self tap:@"Unlock" in:vc];
+        XCTAssertTrue(button.hidden);
+        XCTAssertTrue([self waitUntil:^BOOL{ return ![[vc valueForKey:@"scrollView"] isHidden]; } timeout:30.0]);
+        XCTAssertTrue(button.hidden);
+
+        const char *path = [[self walletFilePathOf:store] fileSystemRepresentation];
+        XCTAssertEqual(chmod(path, 0), 0);
+        [self warningAfterUnlocking:vc with:@"testpass123"];
+        XCTAssertEqual(chmod(path, 0600), 0);
+        XCTAssertTrue(button.hidden, @"A file that cannot be read may be a good one");
+        XCTAssertEqual(alerts.count, (NSUInteger)0);
+        XCTAssertNotNil(nav);
+    }];
+}
+
+- (void)testWipeAndImportAgainAsksFirst {
+    [self withADamagedWallet:^(INKWalletStore *store, INKUnlockViewController *vc, UINavigationController *nav,
+                               UIButton *button, NSMutableArray *alerts) {
+        [self warningAfterUnlocking:vc with:@"testpass123"];
+        [self tap:@"Wipe and import again" in:vc];
+        UIAlertView *alert = alerts.lastObject;
+        XCTAssertEqualObjects(alert.title, @"Wipe and Import Again?");
+        XCTAssertEqualObjects(alert.message, @"This erases the wallet on this phone for good. Go on only if you have "
+            @"its 25 words on paper. Without them the money is lost.");
+        XCTAssertEqualObjects([alert buttonTitleAtIndex:0], @"Cancel");
+        XCTAssertEqualObjects([alert buttonTitleAtIndex:1], @"Wipe");
+        [alert.delegate alertView:alert clickedButtonAtIndex:0];
+        XCTAssertTrue([store walletExists]);
+        XCTAssertEqual(nav.topViewController, vc);
+        XCTAssertFalse(button.hidden);
+
+        [self setFlags:UF_IMMUTABLE ofTheWalletFileOf:store];
+        [self tap:@"Wipe and import again" in:vc];
+        alert = alerts.lastObject;
+        [alert.delegate alertView:alert clickedButtonAtIndex:1];
+        XCTAssertTrue([[[vc valueForKey:@"warningLabel"] text] hasPrefix:@"The wallet could not be erased."]);
+        XCTAssertEqual(nav.topViewController, vc);
+        XCTAssertFalse(button.hidden, @"To try again");
+        [self setFlags:0 ofTheWalletFileOf:store];
+
+        [self tap:@"Wipe and import again" in:vc];
+        alert = alerts.lastObject;
+        NSUInteger asked = alerts.count;
+        [alert.delegate alertView:alert clickedButtonAtIndex:1];
+        XCTAssertFalse([store walletExists]);
+        XCTAssertTrue([self waitUntil:^BOOL{ return nav.viewControllers.count == 2; } timeout:5.0]);
+        XCTAssertTrue([nav.viewControllers[0] isKindOfClass:[INKWelcomeViewController class]]);
+        XCTAssertTrue([nav.topViewController isKindOfClass:[INKImportMnemonicViewController class]]);
+        XCTAssertEqual(alerts.count, asked, @"The user has just asked for it");
+    }];
+}
+
+/// The app has been ended and started again.
+- (INKWalletStore *)startAgainWithTheFilesOf:(INKWalletStore *)store {
+    INKWalletStore *next = [[INKWalletStore alloc] initWithDirectory:[[store guardPath] stringByDeletingLastPathComponent]];
+    ((INKAppDelegate *)[[UIApplication sharedApplication] delegate]).walletStore = next;
+    return next;
+}
+
+// The message says so: restart the phone, then try again.
+- (void)testAWipeThatFailedIsOfferedAgainAfterARestart {
+    [self withADamagedWallet:^(INKWalletStore *store, INKUnlockViewController *vc, UINavigationController *nav,
+                               UIButton *button, NSMutableArray *alerts) {
+        NSString *damaged = [self warningAfterUnlocking:vc with:@"testpass123"];
+        XCTAssertFalse(button.hidden, @"Precondition");
+        [self setFlags:UF_IMMUTABLE ofTheWalletFileOf:store];
+        [self tap:@"Wipe and import again" in:vc];
+        [((UIAlertView *)alerts.lastObject).delegate alertView:alerts.lastObject clickedButtonAtIndex:1];
+        XCTAssertTrue([[[vc valueForKey:@"warningLabel"] text] hasPrefix:@"The wallet could not be erased."]);
+        XCTAssertNotNil(nav);
+
+        INKWalletStore *next = [self startAgainWithTheFilesOf:store];
+        INKUnlockViewController *unlock = [[INKUnlockViewController alloc] init];
+        UINavigationController *nextNav = [[UINavigationController alloc] initWithRootViewController:unlock];
+        XCTAssertEqualObjects([self warningAfterUnlocking:unlock with:@"testpass123"], damaged);
+        XCTAssertFalse([self buttonTitled:@"Wipe and import again" in:unlock].hidden);
+        XCTAssertEqual([self failedAttemptsOf:unlock], (NSUInteger)0);
+        [self setFlags:0 ofTheWalletFileOf:next];
+        [self tap:@"Wipe and import again" in:unlock];
+        [((UIAlertView *)alerts.lastObject).delegate alertView:alerts.lastObject clickedButtonAtIndex:1];
+        XCTAssertFalse([next walletExists]);
+        XCTAssertTrue([self waitUntil:^BOOL{
+            return [nextNav.topViewController isKindOfClass:[INKImportMnemonicViewController class]];
+        } timeout:5.0]);
+    }];
+}
+
+// Coming back to the app replaces the screen; whoever comes back may be somebody else.
+- (void)testTheQuestionAboutAWipeDoesNotOutliveTheScreen {
+    [self withADamagedWallet:^(INKWalletStore *store, INKUnlockViewController *vc, UINavigationController *nav,
+                               UIButton *button, NSMutableArray *alerts) {
+        (void)button;
+        NSMutableArray *cleared = [NSMutableArray array], *dismissed = [NSMutableArray array];
+        [self recordClearedDelegates:cleared dismissals:dismissed of:alerts];
+        [self warningAfterUnlocking:vc with:@"testpass123"];
+        [self tap:@"Wipe and import again" in:vc];
+        [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationDidEnterBackgroundNotification object:nil];
+        XCTAssertEqualObjects(dismissed, alerts);
+        XCTAssertTrue([cleared containsObject:alerts.lastObject]);
+        // Answered all the same, once the screen has gone
+        nav.viewControllers = @[[[UIViewController alloc] init]];
+        [(id<UIAlertViewDelegate>)vc alertView:alerts.lastObject clickedButtonAtIndex:1];
+        XCTAssertTrue([store walletExists]);
+    }];
+}
+
+#pragma mark - An empty passphrase
+
+// Nobody can have set one, so it is a slip of the finger and not a guess.
+- (void)testAnEmptyPassphraseIsNeitherTriedNorCounted {
+    for (NSNumber *tag in @[@0, @100, @200]) {
+        for (id nothing in @[@"", [NSNull null]]) {
+            [self withTemporaryStore:^(INKWalletStore *store) {
+                NSMutableArray *alerts = [self recordAlerts];
+                [store saveMnemonic:kINKTestValidSeed address:@"4addr" viewKey:@"vk" spendKey:@"sk"
+                      restoreHeight:7 withPassphrase:@"testpass123"];
+                INKBruteForceGuard *guard = [self storedGuardOf:store];
+                for (int i = 0; i < 9; i++) [guard recordFailedAttempt];
+                [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:0]];
+                NSData *counter = [NSData dataWithContentsOfFile:[store guardPath]];
+                NSUInteger (^derivations)(void) = [self countDerivations];
+                UINavigationController *nav = [self enter:nothing == [NSNull null] ? nil : nothing onScreen:tag.integerValue];
+                UIViewController *vc = nav.viewControllers[0];
+                if (tag.integerValue == 0) {
+                    XCTAssertFalse([[vc valueForKey:@"scrollView"] isHidden], @"No spinner");
+                    [(id<UITextFieldDelegate>)vc textFieldShouldReturn:[vc valueForKey:@"passphraseField"]];
+                    XCTAssertFalse([[vc valueForKey:@"scrollView"] isHidden]);
+                    XCTAssertTrue([[vc valueForKey:@"unlockButton"] isEnabled]);
+                    XCTAssertFalse([self staysAwake]);
+                } else {
+                    XCTAssertEqualObjects(alerts, @[@"Error: Enter your passphrase."]);
+                }
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+                XCTAssertEqual(derivations(), (NSUInteger)0, @"screen %@", tag);
+                XCTAssertEqualObjects([NSData dataWithContentsOfFile:[store guardPath]], counter, @"screen %@", tag);
+                XCTAssertTrue([store walletExists], @"screen %@", tag);
+            }];
+        }
+    }
+}
+
+#pragma mark - Wrong passphrases before
+
+// Nobody should learn of the limit from the wipe.
+- (void)testTheUnlockScreenWarnsOfTheWipeRightAfterAWrongPassphrase {
+    for (NSNumber *before in @[@5, @6, @8]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            [store saveMnemonic:kINKTestValidSeed address:@"4addr" viewKey:@"vk" spendKey:@"sk"
+                  restoreHeight:7 withPassphrase:@"testpass123"];
+            INKBruteForceGuard *guard = [self storedGuardOf:store];
+            for (int i = 0; i < before.intValue; i++) [guard recordFailedAttempt];
+            [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:0]];
+            INKUnlockViewController *vc = [[INKUnlockViewController alloc] init];
+            NSString *expected = @{
+                @5: @"Incorrect passphrase (6/10 attempts)",
+                @6: @"Incorrect passphrase (7/10 attempts)\n3 attempts remaining before wipe",
+                @8: @"Incorrect passphrase (9/10 attempts)\n1 attempt remaining before wipe",
+            }[before];
+            XCTAssertEqualObjects([self warningAfterUnlocking:vc with:@"wrongpass"], expected);
+            // It is still there when the delay is over.
+            [[vc valueForKey:@"guard"] setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSinceNow:-3601]];
+            [vc countdownTick];
+            XCTAssertEqualObjects([[vc valueForKey:@"warningLabel"] text], expected);
+            XCTAssertFalse([[vc valueForKey:@"warningLabel"] isHidden]);
+        }];
+    }
+}
+
+- (UILabel *)labelIn:(UIViewController *)vc containing:(NSString *)part {
+    for (UIView *view in [self allSubviewsOf:vc.view]) {
+        if (![view isKindOfClass:[UILabel class]] || view.hidden) continue;
+        if ([((UILabel *)view).text rangeOfString:part].length > 0) return (UILabel *)view;
+    }
+    return nil;
+}
+
+// A correct passphrase clears the count, so this is the only time the owner can learn
+// that somebody else has had the phone.
+- (void)testTheMainScreenSaysHowManyWrongPassphrasesCameBefore {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [store saveMnemonic:kINKTestValidSeed address:@"4a" viewKey:@"v" spendKey:@"s"
+              restoreHeight:3123456 withPassphrase:@"testpass123"];
+        NSDictionary *expected = @{
+            @0: @"",
+            @1: @"1 wrong or interrupted passphrase attempt before this unlock. If it was not yours, somebody has had this phone.",
+            @9: @"9 wrong or interrupted passphrase attempts before this unlock. If they were not yours, somebody has had this phone.",
+        };
+        for (NSNumber *count in @[@1, @0, @9]) {
+            INKBruteForceGuard *guard = [self storedGuardOf:store];
+            for (int i = 0; i < count.intValue; i++) [guard recordFailedAttempt];
+            if (count.intValue) [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:1000]];
+            UINavigationController *nav = [[UINavigationController alloc] init];
+            INKMainViewController *main = [self unlockWith:@"testpass123" in:nav];
+            [main.wallet close];
+            [self assertLayoutFitsIPhone4:main name:@"Main"];
+            UILabel *label = [self labelIn:main containing:@"before this unlock"];
+            XCTAssertEqualObjects(label.text ?: @"", expected[count]);
+            XCTAssertEqual([[self storedGuardOf:store] attemptsNotShown], count.integerValue);
+            [main viewDidAppear:NO];
+            XCTAssertEqual([[self storedGuardOf:store] attemptsNotShown], (NSInteger)0, @"Now they have been shown");
+            if (!label) continue;
+            XCTAssertLessThanOrEqual([label sizeThatFits:CGSizeMake(label.bounds.size.width, CGFLOAT_MAX)].height,
+                label.bounds.size.height);
+            XCTAssertLessThanOrEqual(CGRectGetMaxY(label.frame), kIPhone4Height - kNavBarHeight - kStatusBarHeight);
+            for (UIView *other in label.superview.subviews) {
+                if (other != label && !other.hidden && !INKIsScrollIndicator(other)) XCTAssertFalse(CGRectIntersectsRect(other.frame, label.frame), @"%@", other);
+            }
+        }
+    }];
+}
+
+// The count is cleared as soon as the passphrase is found right. An unlock takes long
+// enough to leave the app during it.
+- (void)testAnUnlockThatShowsNoMainScreenKeepsTheAttemptsForTheNext {
+    INKStandInForIOS *ios = [self standInForIOS];
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [store saveMnemonic:kINKFileSeed address:kINKFileAddress viewKey:kINKFileViewKey
+                   spendKey:kINKFileSpendKey restoreHeight:3123456 withPassphrase:kINKFilePassphrase];
+        for (int i = 0; i < 3; i++) [[self storedGuardOf:store] recordFailedAttempt];
+        UINavigationController *nav = [self enter:kINKFilePassphrase opening:YES
+                                        meanwhile:^(UINavigationController *shown) {
+            (void)shown;
+            [self goToTheBackground:ios];
+        }];
+        [self waitForTheEndOfTheTask:ios];
+        XCTAssertEqual(nav.viewControllers.count, (NSUInteger)1, @"Precondition");
+        XCTAssertEqual([[self storedGuardOf:store] failedAttemptCount], (NSInteger)0);
+
+        store = [self startAgainWithTheFilesOf:store];
+        [self comeBack:ios];
+        [self assertCanBeUsed:nav.topViewController];
+        INKWallet *wallet = [self unlockOnTheScreenShownIn:nav for:ios];
+        [wallet close];
+        UILabel *label = [self labelIn:nav.topViewController containing:@"before this unlock"];
+        XCTAssertTrue([label.text hasPrefix:@"3 wrong or interrupted passphrase attempts before this unlock."], @"%@", label.text);
+        [nav.topViewController viewDidAppear:NO];
+        [nav.topViewController viewDidAppear:NO];
+
+        [self comeBack:ios];
+        [self assertCanBeUsed:nav.topViewController];
+        wallet = [self unlockOnTheScreenShownIn:nav for:ios];
+        [wallet close];
+        XCTAssertNil([self labelIn:nav.topViewController containing:@"before this unlock"], @"Once is enough");
+    }];
+    // monero_c does not open this one.
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [store saveMnemonic:kINKTestBadChecksumSeed withPassphrase:@"testpass123"];
+        for (int i = 0; i < 2; i++) [[self storedGuardOf:store] recordFailedAttempt];
+        INKUnlockViewController *vc = [[INKUnlockViewController alloc] init];
+        XCTAssertTrue([[self warningAfterUnlocking:vc with:@"testpass123"] hasPrefix:@"Could not open the wallet."]);
+        [self waitForTheEndOfTheTask:ios];
+        XCTAssertEqual([[self storedGuardOf:store] attemptsNotShown], (NSInteger)2);
+    }];
+}
+
+#pragma mark - The seed and the background
+
+/// The passphrases that the wallet store is given to check or to save with until the
+/// test ends.
+- (NSMutableArray *)recordPassphrases {
+    NSMutableArray *passphrases = [NSMutableArray array];
+    SEL check = @selector(checkPassphrase:countedBy:mnemonic:keys:keysUnreadable:);
+    Method method = class_getInstanceMethod([INKWalletStore class], check);
+    typedef INKPassphraseVerdict (*Check)(id, SEL, id, id, NSMutableString **, NSDictionary **, BOOL *);
+    Check original = (Check)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^INKPassphraseVerdict(
+            id me, NSString *passphrase, id guard, NSMutableString **seed, NSDictionary **keys, BOOL *unreadable) {
+        @synchronized(passphrases) { [passphrases addObject:passphrase]; }
+        return original(me, check, passphrase, guard, seed, keys, unreadable);
+    }));
+    SEL save = @selector(saveMnemonic:address:viewKey:spendKey:restoreHeight:withPassphrase:);
+    Method saveMethod = class_getInstanceMethod([INKWalletStore class], save);
+    typedef BOOL (*Save)(id, SEL, id, id, id, id, uint64_t, id);
+    Save originalSave = (Save)method_getImplementation(saveMethod);
+    method_setImplementation(saveMethod, imp_implementationWithBlock(
+        ^BOOL(id me, id seed, id address, id view, id spend, uint64_t height, id passphrase) {
+            @synchronized(passphrases) { [passphrases addObject:passphrase]; }
+            return originalSave(me, save, seed, address, view, spend, height, passphrase);
+        }));
+    [self addTeardownBlock:^{
+        method_setImplementation(method, (IMP)original);
+        method_setImplementation(saveMethod, (IMP)originalSave);
+    }];
+    return passphrases;
+}
+
+- (void)saveACompleteWalletIn:(INKWalletStore *)store {
+    XCTAssertTrue([store saveMnemonic:kINKTestValidSeed address:@"4a" viewKey:@"the view key" spendKey:@"the spend key"
+                        restoreHeight:3123456 withPassphrase:@"oldpass12"]);
+}
+
+- (void)testSettingsErasesTheSeedTheKeysAndThePassphrases {
+    INKStandInForIOS *ios = [self standInForIOS];
+    [self recordAlerts];
+    // The answers given one after the other, and what happens then.
+    NSArray *cases = @[
+        @[@[@100, @"oldpass12"]], @[@[@100, @"wrongpass"]],
+        @[@[@200, @"oldpass12"], @[@201, @"newpass12"], @[@202, @"newpass12"]],
+        @[@[@200, @"oldpass12"], @[@201, @"newpass12"], @[@202, @"different"]],
+        @[@[@200, @"oldpass12"], @[@201, @"short"]],
+        @[@[@200, @"oldpass12"], @[@201, @"oldpass12"]],
+        @[@[@200, @"wrongpass"]],
+        @[@[@200, @"oldpass12"], @"background"],
+        @[@[@200, @"oldpass12"], @[@201, @"newpass12"], @"background"],
+        @[@[@200, @"oldpass12"], @[@201, @"newpass12"], @"gone"],
+        @[@"background", @[@200, @"oldpass12"]], @[@"background", @[@100, @"oldpass12"]],
+    ];
+    NSMutableArray *passphrases = [self recordPassphrases];
+    NSMutableArray *secrets = [self recordDecryptedSecrets];
+    for (NSArray *steps in cases) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            [self saveACompleteWalletIn:store];
+            [passphrases removeAllObjects];
+            [secrets removeAllObjects];
+            ios.state = UIApplicationStateActive;
+            @autoreleasepool {
+                UINavigationController *nav = nil;
+                INKSettingsViewController *vc = [self settingsScreenIn:&nav];
+                for (id step in steps) {
+                    if ([step isEqual:@"background"]) [self goToTheBackground:ios];
+                    if ([step isEqual:@"gone"]) nav.viewControllers = @[[[UIViewController alloc] init]];
+                    if ([step isKindOfClass:[NSArray class]]) [self answer:[step[0] integerValue] with:step[1] on:vc];
+                }
+            }
+            XCTAssertGreaterThan(passphrases.count, (NSUInteger)0, @"%@", steps);
+            BOOL right = [[steps description] rangeOfString:@"wrongpass"].location == NSNotFound;
+            XCTAssertEqual(secrets.count > 0, right, @"%@", steps);
+            BOOL (^erased)(void) = ^BOOL{
+                for (NSString *secret in [passphrases arrayByAddingObjectsFromArray:secrets]) {
+                    if (secret.length > 0) return NO;
+                }
+                return YES;
+            };
+            XCTAssertTrue([self waitUntil:erased timeout:3.0], @"%@ %@ %@", steps, passphrases, secrets);
+        }];
+    }
+}
+
+/// Whether a word of the seed is in a label of `vc`, or something is still drawn in
+/// one of `labels`.
+- (BOOL)aWordIsIn:(UIViewController *)vc orDrawnIn:(NSArray *)labels {
+    for (NSString *word in [kINKTestValidSeed componentsSeparatedByString:@" "]) {
+        if ([self labelIn:vc containing:word]) return YES;
+        for (UILabel *label in labels) {
+            if ([label.text rangeOfString:word].length > 0 || label.layer.contents) return YES;
+        }
+    }
+    return NO;
+}
+
+- (NSArray *)drawnLabelsWithWordsIn:(UIViewController *)vc {
+    NSMutableArray *labels = [NSMutableArray array];
+    NSArray *words = [kINKTestValidSeed componentsSeparatedByString:@" "];
+    for (UIView *view in [self allSubviewsOf:vc.view]) {
+        if (![view isKindOfClass:[UILabel class]]) continue;
+        NSString *first = [((UILabel *)view).text componentsSeparatedByString:@" "].firstObject;
+        if (![words containsObject:first ?: @""]) continue;
+        [view.layer setNeedsDisplay];
+        [view.layer displayIfNeeded];
+        XCTAssertNotNil(view.layer.contents, @"Precondition: it is drawn");
+        [labels addObject:view];
+    }
+    return labels;
+}
+
+- (void)testNoWordOfTheSeedStaysInTheBackground {
+    INKStandInForIOS *ios = [self standInForIOS];
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [self saveACompleteWalletIn:store];
+        UINavigationController *nav = nil;
+        INKSettingsViewController *settings = [self settingsScreenIn:&nav];
+        [self showInWindow:nav];
+        [self answer:100 with:@"oldpass12" on:settings];
+        [self finishTransitionIn:nav];
+        NSArray *labels = [self drawnLabelsWithWordsIn:nav.topViewController];
+        XCTAssertEqual(labels.count, (NSUInteger)1);
+        [self goToTheBackground:ios];
+        XCTAssertFalse([self aWordIsIn:nav.topViewController orDrawnIn:labels]);
+        XCTAssertNil([settings valueForKey:@"mnemonicClearTimer"]);
+        XCTAssertFalse([self staysAwake]);
+
+        ios.state = UIApplicationStateActive;
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:INKBackupUnconfirmedKey];
+        INKMnemonicBackupViewController *backup = [[INKMnemonicBackupViewController alloc] init];
+        NSMutableString *seed = [kINKTestValidSeed mutableCopy];
+        backup.mnemonic = seed;
+        nav.viewControllers = @[backup];
+        [self finishTransitionIn:nav];
+        labels = [self drawnLabelsWithWordsIn:backup];
+        XCTAssertEqual(labels.count, (NSUInteger)25);
+        [self goToTheBackground:ios];
+        XCTAssertFalse([self aWordIsIn:backup orDrawnIn:labels]);
+        XCTAssertNil(backup.mnemonic);
+        XCTAssertEqual(seed.length, (NSUInteger)0);
+        // Nobody can have read them now.
+        [self tap:@"I've Written It Down" in:backup];
+        XCTAssertTrue([self backupIsUnconfirmed]);
+        XCTAssertEqual(nav.topViewController, backup);
+    }];
+}
+
+- (void)testASeedDecryptedWhileTheAppIsNotActiveIsNotShown {
+    INKStandInForIOS *ios = [self standInForIOS];
+    [self recordAlerts];
+    for (NSNumber *state in @[@(UIApplicationStateBackground), @(UIApplicationStateInactive)]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            [self saveACompleteWalletIn:store];
+            UINavigationController *nav = nil;
+            INKSettingsViewController *vc = [self settingsScreenIn:&nav];
+            ios.state = state.integerValue;
+            [self answer:100 with:@"oldpass12" on:vc];
+            XCTAssertEqual(nav.topViewController, vc);
+            XCTAssertFalse([self staysAwake]);
+            XCTAssertNil([vc valueForKey:@"mnemonicClearTimer"]);
+            ios.state = UIApplicationStateActive;
+            [self answer:100 with:@"oldpass12" on:vc];
+            XCTAssertNotNil([self labelIn:nav.topViewController containing:@"washing"]);
+            [vc clearMnemonicDisplay];
+        }];
+    }
+}
+
+// The way back to the words, for an owner who has not written them down.
+- (void)testANewWalletWhoseBackupWasInterruptedStillShowsItsWords {
+    INKStandInForIOS *ios = [self standInForIOS];
+    NSMutableArray *alerts = [self recordAlerts];
+    for (NSNumber *duringTheSave in @[@NO, @YES]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            XCTAssertFalse([store walletExists]);
+            [alerts removeAllObjects];
+            INKAppDelegate *app = (INKAppDelegate *)[[UIApplication sharedApplication] delegate];
+            UINavigationController *original = app.navigationController;
+            UINavigationController *nav = app.navigationController = [[UINavigationController alloc] init];
+            INKSetPassphraseViewController *set = [self setPassphraseAfterImporting:nil in:nav];
+            NSString *words = [set.mnemonic copy];
+            NSMutableString *seed = set.mnemonic;
+            [self typePassphraseIn:set];
+            [self tap:@"Set Passphrase" in:set];
+            if (duringTheSave.boolValue) [self goToTheBackground:ios];
+            XCTAssertTrue([self waitUntil:^BOOL{ return nav.topViewController != set; } timeout:30.0]);
+            if (!duringTheSave.boolValue) {
+                XCTAssertTrue([nav.topViewController isKindOfClass:[INKMnemonicBackupViewController class]]);
+                XCTAssertNotNil([self labelIn:nav.topViewController containing:
+                    [words componentsSeparatedByString:@" "].firstObject]);
+                [self goToTheBackground:ios];
+            }
+            XCTAssertEqual(seed.length, (NSUInteger)0);
+            XCTAssertTrue([self backupIsUnconfirmed]);
+
+            [self comeBack:ios];
+            UIViewController *unlock = nav.topViewController;
+            [self assertCanBeUsed:unlock];
+            ((UITextField *)[unlock valueForKey:@"passphraseField"]).text = @"testpass123";
+            [self tap:@"Unlock" in:unlock];
+            XCTAssertTrue([self waitUntil:^BOOL{ return nav.viewControllers.count == 2; } timeout:60.0]);
+            XCTAssertEqualObjects(alerts, @[@"Backup: You have not confirmed that you wrote down the 25 words. "
+                @"They are under Settings, View Mnemonic Seed."]);
+            INKMainViewController *main = (INKMainViewController *)nav.topViewController;
+            XCTAssertNotNil(main.view);
+            [self tap:@"Settings" in:main];
+            INKSettingsViewController *settings = (INKSettingsViewController *)nav.topViewController;
+            XCTAssertTrue([settings isKindOfClass:[INKSettingsViewController class]]);
+            XCTAssertNotNil(settings.view);
+            [self answer:100 with:@"testpass123" on:settings];
+            XCTAssertNotNil([self labelIn:nav.topViewController containing:words]);
+            XCTAssertTrue([self backupIsUnconfirmed], @"Until the user says so");
+            [settings clearMnemonicDisplay];
+            [main.wallet close];
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:INKBackupUnconfirmedKey];
+            app.navigationController = original;
+        }];
+    }
+}
+
+// Otherwise iOS may suspend the app with the seed, the keys and the passphrases in
+// its memory.
+- (void)testEveryEndOfWorkWithThePassphraseInSettingsGivesTheTimeBackOnce {
+    INKStandInForIOS *ios = [self standInForIOS];
+    [self recordAlerts];
+    __block BOOL savesWork = YES;
+    [self withTemporaryStore:^(INKWalletStore *unused) {
+        (void)unused;
+        [self beforeEachSave:^BOOL{ return savesWork; }];
+        for (NSString *work in @[@"100 right", @"100 wrong", @"100 tenth", @"200 right", @"200 wrong", @"202 right", @"202 fails"]) {
+            for (NSString *end in @[@"active", @"background", @"expires", @"gone"]) {
+                [self withTemporaryStore:^(INKWalletStore *store) {
+                    NSString *name = [NSString stringWithFormat:@"%@, %@", work, end];
+                    savesWork = YES;
+                    [self saveACompleteWalletIn:store];
+                    INKBruteForceGuard *guard = [self storedGuardOf:store];
+                    for (int i = 0; i < 9 && [work hasSuffix:@"tenth"]; i++) [guard recordFailedAttempt];
+                    [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:0]];
+                    UINavigationController *nav = nil;
+                    INKSettingsViewController *vc = [self settingsScreenIn:&nav];
+                    NSInteger tag = work.integerValue;
+                    if (tag == 202) {
+                        [self answer:200 with:@"oldpass12" on:vc];
+                        [self answer:201 with:@"newpass12" on:vc];
+                        savesWork = [work hasSuffix:@"right"];
+                    }
+                    [self waitUntil:^BOOL{ return NO; } timeout:0.05];
+                    [ios.tasks removeAllObjects];
+
+                    BOOL right = [work hasSuffix:@"right"] || [work hasSuffix:@"fails"];
+                    UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"" message:@"" delegate:nil
+                        cancelButtonTitle:@"Cancel" otherButtonTitles:@"Next", nil];
+                    alert.alertViewStyle = UIAlertViewStyleSecureTextInput;
+                    alert.tag = tag;
+                    [alert textFieldAtIndex:0].text = !right ? @"wrongpass" : tag == 202 ? @"newpass12" : @"oldpass12";
+                    [(id<UIAlertViewDelegate>)vc alertView:alert clickedButtonAtIndex:1];
+                    XCTAssertEqualObjects(ios.tasks, @[kBegun], @"%@", name);
+                    if (![end isEqual:@"active"]) [self goToTheBackground:ios];
+                    if ([end isEqual:@"gone"]) [self comeBack:ios];
+                    if ([end isEqual:@"gone"]) nav.viewControllers = @[[[UIViewController alloc] init]];
+                    if ([end isEqual:@"expires"] && ios.expired) ios.expired();
+                    XCTAssertTrue([self waitForSettingsBackgroundWork:vc]);
+                    [self waitForTheEndOfTheTask:ios];
+                    XCTAssertEqualObjects(ios.tasks, (@[kBegun, kEnded]), @"%@", name);
+                    ios.state = UIApplicationStateActive;
+                    XCTAssertEqualObjects([store loadMnemonicWithPassphrase:
+                        [work isEqual:@"202 right"] ? @"newpass12" : @"oldpass12"],
+                        [work hasSuffix:@"tenth"] ? nil : kINKTestValidSeed, @"%@", name);
+                    [vc clearMnemonicDisplay];
+                }];
+            }
+        }
+    }];
+}
+
+- (void)testSavingANewOrImportedWalletAsksForTimeAndGivesItBackOnce {
+    INKStandInForIOS *ios = [self standInForIOS];
+    __block BOOL savesWork = YES;
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [self beforeEachSave:^BOOL{ return savesWork; }];
+        for (NSNumber *importing in @[@YES, @NO]) {
+            for (NSNumber *works in @[@YES, @NO]) {
+                for (NSNumber *inBackground in @[@NO, @YES]) {
+                    NSString *name = [NSString stringWithFormat:@"%@ %@ %@", importing, works, inBackground];
+                    savesWork = works.boolValue;
+                    [ios.tasks removeAllObjects];
+                    INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
+                    NSMutableString *seed = vc.mnemonic = [kINKTestValidSeed mutableCopy];
+                    vc.isImporting = importing.boolValue;
+                    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+                    [self typePassphraseIn:vc];
+                    [self tap:@"Set Passphrase" in:vc];
+                    XCTAssertEqualObjects(ios.tasks, @[kBegun], @"%@", name);
+                    if (inBackground.boolValue) [self goToTheBackground:ios];
+                    [self waitForTheEndOfTheTask:ios];
+                    XCTAssertEqualObjects(ios.tasks, (@[kBegun, kEnded]), @"%@", name);
+                    ios.state = UIApplicationStateActive;
+                    XCTAssertEqual([store walletExists], works.boolValue, @"%@", name);
+                    // Not stored anywhere yet: the user can only try again with it.
+                    if (!works.boolValue) XCTAssertEqualObjects(vc.mnemonic, kINKTestValidSeed, @"%@", name);
+                    BOOL backup = works.boolValue && !importing.boolValue && !inBackground.boolValue;
+                    XCTAssertEqual([nav.topViewController isKindOfClass:[INKMnemonicBackupViewController class]], backup, @"%@", name);
+                    if (works.boolValue && !backup) XCTAssertEqual(seed.length, (NSUInteger)0, @"%@", name);
+                    XCTAssertTrue([store wipe]);
+                }
+            }
+        }
+    }];
+}
+
+#pragma mark - A screenshot of the seed
+
+- (NSUInteger)alertsAfterAScreenshot:(NSMutableArray *)alerts {
+    [alerts removeAllObjects];
+    [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationUserDidTakeScreenshotNotification
+                                                        object:[UIApplication sharedApplication]];
+    for (NSString *alert in alerts) {
+        XCTAssertEqualObjects(alert, @"Delete the Screenshot: The phone has saved a picture of your 25 words. Whoever "
+            @"finds it can take your money. Delete it in Photos, and also from Recently Deleted if there is such an album.");
+    }
+    return alerts.count;
+}
+
+- (void)testAScreenshotOfTheSeedBringsAWarning {
+    NSMutableArray *alerts = [self recordAlerts];
+    INKMnemonicBackupViewController *backup = [[INKMnemonicBackupViewController alloc] init];
+    backup.mnemonic = [kINKTestValidSeed mutableCopy];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:backup];
+    [self showInWindow:nav];
+    XCTAssertEqual([self alertsAfterAScreenshot:alerts], (NSUInteger)1);
+    [self tap:@"I've Written It Down" in:backup];
+    [self finishTransitionIn:nav];
+    XCTAssertEqual([self alertsAfterAScreenshot:alerts], (NSUInteger)0, @"The words are gone");
+    XCTAssertFalse([self aWordIsIn:backup orDrawnIn:@[]], @"This screen stays below the pairing screen");
+
+    INKSettingsViewController *settings = [[INKSettingsViewController alloc] init];
+    nav.viewControllers = @[settings];
+    [self finishTransitionIn:nav];
+    XCTAssertEqual([self alertsAfterAScreenshot:alerts], (NSUInteger)0);
+    [settings showReadOnlyMnemonic:kINKTestValidSeed];
+    [self finishTransitionIn:nav];
+    XCTAssertEqual([self alertsAfterAScreenshot:alerts], (NSUInteger)1);
+    [(NSTimer *)[settings valueForKey:@"mnemonicClearTimer"] fire];
+    XCTAssertEqual([self alertsAfterAScreenshot:alerts], (NSUInteger)0);
+}
+
+#pragma mark - What an unlock leaves in memory
+
+/// The seeds, view keys and spend keys that the wallet store decrypts until the test
+/// ends.
+- (NSMutableArray *)recordDecryptedSecrets {
+    NSMutableArray *secrets = [NSMutableArray array];
+    for (NSString *name in @[@"mnemonicFrom:", @"keysFrom:"]) {
+        SEL selector = NSSelectorFromString(name);
+        Method method = class_getInstanceMethod([INKWalletStore class], selector);
+        typedef id (*From)(id, SEL, id);
+        From original = (From)method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^id(id me, id plaintext) {
+            id result = original(me, selector, plaintext);
+            @synchronized(secrets) {
+                if ([result isKindOfClass:[NSString class]]) [secrets addObject:result];
+                if ([result isKindOfClass:[NSDictionary class]]) {
+                    [secrets addObjectsFromArray:@[result[@"viewKey"], result[@"spendKey"]]];
+                }
+            }
+            return result;
+        }));
+        [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+    }
+    return secrets;
+}
+
+- (void)testAnUnlockErasesTheSeedTheKeysAndThePassphrase {
+    for (NSString *seed in @[kINKTestValidSeed, kINKTestBadChecksumSeed]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            [store saveMnemonic:seed address:@"4a" viewKey:@"the view key" spendKey:@"the spend key"
+                  restoreHeight:3123456 withPassphrase:@"testpass123"];
+            NSMutableArray *secrets = [self recordDecryptedSecrets];
+            NSMutableDictionary *given = [self recordSecretsWithout:nil];
+            SEL check = @selector(performUnlockWithPassphrase:);
+            Method method = class_getInstanceMethod([INKUnlockViewController class], check);
+            typedef void (*Perform)(id, SEL, id);
+            Perform original = (Perform)method_getImplementation(method);
+            method_setImplementation(method, imp_implementationWithBlock(^(id me, NSString *passphrase) {
+                [secrets addObject:passphrase];
+                original(me, check, passphrase);
+            }));
+            [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+
+            for (NSString *passphrase in @[@"testpass123", @"wrongpass"]) {
+                [secrets removeAllObjects];
+                INKUnlockViewController *unlock = [[INKUnlockViewController alloc] init];
+                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:unlock];
+                XCTAssertNotNil(unlock.view);
+                ((UITextField *)[unlock valueForKey:@"passphraseField"]).text = passphrase;
+                [self tap:@"Unlock" in:unlock];
+                XCTAssertTrue([self waitUntil:^BOOL{ return ![self staysAwake]; } timeout:60.0]);
+                XCTAssertEqual(secrets.count, (NSUInteger)([passphrase isEqual:@"testpass123"] ? 4 : 1));
+                for (NSString *secret in secrets) XCTAssertEqualObjects(secret, @"");
+                // The key record is of another wallet, so the spend key is read to save it again.
+                if (nav.viewControllers.count > 1) {
+                    XCTAssertEqual(given.count, (NSUInteger)2);
+                    XCTAssertTrue([self areErased:given]);
+                }
+                if (nav.viewControllers.count > 1) [[(INKMainViewController *)nav.topViewController wallet] close];
+            }
+        }];
+    }
+}
+
 #pragma mark - The background during an unlock
 
 - (void)watchOpenedWallets {
@@ -5580,6 +6845,8 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
 - (INKStandInForIOS *)standInForIOS {
     INKStandInForIOS *ios = [[INKStandInForIOS alloc] init];
     ios.tasks = [NSMutableArray array];
+    static UIBackgroundTaskIdentifier sStandIns = 0;
+    UIBackgroundTaskIdentifier standInTask = kFirstStandInTask + sStandIns++;
     [self watchOpenedWallets];
     SEL endTask = @selector(endBackgroundTask:);
     void (*end)(id, SEL, UIBackgroundTaskIdentifier) = (void (*)(id, SEL, UIBackgroundTaskIdentifier))
@@ -5596,11 +6863,11 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
             (void)app;
             [ios.tasks addObject:kBegun];
             ios.expired = expired;
-            return kStandInTask;
+            return standInTask;
         },
         @"endBackgroundTask:": ^(id app, UIBackgroundTaskIdentifier task) {
-            if (task != kStandInTask) {  // begun before this test
-                end(app, endTask, task);
+            if (task != standInTask) {  // begun before this test
+                if (task < kFirstStandInTask) end(app, endTask, task);
                 return;
             }
             XCTAssertTrue([NSThread isMainThread], @"Where the time runs out too");
@@ -5619,6 +6886,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     UIApplication *app = [UIApplication sharedApplication];
     ios.state = UIApplicationStateBackground;
     [app.delegate applicationDidEnterBackground:app];
+    [[NSNotificationCenter defaultCenter] postNotificationName:UIApplicationDidEnterBackgroundNotification object:app];
 }
 
 - (void)comeBack:(INKStandInForIOS *)ios {
@@ -5750,6 +7018,44 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
         XCTAssertEqualObjects(wallet.primaryAddress, kINKFileAddress);
         [wallet close];
     }];
+}
+
+// Nothing secret is shown then, and the user must learn why nothing happens.
+- (void)testSettingsSaysThatACheckWasInterruptedWhileTheAppWasInactive {
+    INKStandInForIOS *ios = [self standInForIOS];
+    NSMutableArray *alerts = [self recordAlerts];
+    __block UIApplicationState meanwhile = UIApplicationStateActive;
+    [self beforeEachKeyDerivation:^(NSData *salt) { (void)salt; ios.state = meanwhile; }];
+    for (NSNumber *state in @[@(UIApplicationStateInactive), @(UIApplicationStateBackground)]) {
+        for (NSNumber *tag in @[@100, @200]) {
+            [self withTemporaryStore:^(INKWalletStore *store) {
+                [self saveACompleteWalletIn:store];
+                UINavigationController *nav = nil;
+                INKSettingsViewController *settings = [self settingsScreenIn:&nav];
+                [alerts removeAllObjects];
+                meanwhile = state.integerValue;
+                [self answer:tag.integerValue with:@"oldpass12" on:settings];
+                XCTAssertEqual(nav.topViewController, settings);
+                BOOL inactive = state.integerValue == UIApplicationStateInactive;
+                XCTAssertEqualObjects(alerts, inactive ? @[@"Error: Inkan was interrupted. Please try again."] : @[],
+                    @"%@ %@", state, tag);
+                XCTAssertNil([settings valueForKey:@"change"]);
+                XCTAssertEqual([[self storedGuardOf:store] failedAttemptCount], (NSInteger)0);
+
+                // Trying again works.
+                meanwhile = UIApplicationStateActive;
+                [alerts removeAllObjects];
+                [self answer:tag.integerValue with:@"oldpass12" on:settings];
+                if (tag.integerValue == 100) {
+                    XCTAssertNotEqual(nav.topViewController, settings);
+                    XCTAssertEqualObjects(alerts, @[]);
+                    [settings clearMnemonicDisplay];
+                } else {
+                    XCTAssertTrue([alerts.lastObject hasPrefix:@"New Passphrase"], @"%@", alerts);
+                }
+            }];
+        }
+    }
 }
 
 // The wallet cannot be closed before a call on another one has ended.
@@ -5940,7 +7246,7 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
     };
     UIViewController *(^pair)(void) = ^UIViewController *{
         INKExportViewKeyViewController *vc = [[INKExportViewKeyViewController alloc] init];
-        vc.mnemonic = kINKTestValidSeed;
+        vc.mnemonic = [kINKTestValidSeed mutableCopy];
         XCTAssertNotNil(vc.view);
         return vc;
     };
@@ -5956,6 +7262,406 @@ static void INKTest_replaceCharactersInRange_stub(id self_arg, SEL _cmd,
         XCTAssertTrue(sOpened.walletPtr == NULL, @"%@", vc);
         ios.state = UIApplicationStateActive;
     }
+}
+
+
+#pragma mark - The lock after five minutes without a touch
+
+/// The clock that decides how long nobody has touched the screen, until the test ends.
+- (void)useAsNow:(NSTimeInterval *)now {
+    Method method = class_getInstanceMethod([INKAppDelegate class], @selector(now));
+    IMP original = method_setImplementation(method, imp_implementationWithBlock(^NSTimeInterval(id me) {
+        (void)me;
+        return *now;
+    }));
+    [self addTeardownBlock:^{
+        method_setImplementation(method, original);
+        // By the real clock again. Otherwise the app would lock at once, in the next test.
+        [(INKAppDelegate *)[[UIApplication sharedApplication] delegate] somebodyIsThere];
+    }];
+}
+
+/// Lets `seconds` go by as the app sees it: it looks every few seconds.
+- (void)let:(NSTimeInterval)seconds passOn:(NSTimeInterval *)now {
+    INKAppDelegate *app = (INKAppDelegate *)[[UIApplication sharedApplication] delegate];
+    NSTimeInterval end = *now + seconds;
+    while (*now < end) {
+        *now = MIN(*now + 5.0, end);
+        [app lockIfIdle];
+    }
+}
+
+/// An unlocked app in a store with a wallet, with `wallet` on its main screen.
+- (UINavigationController *)unlockedAppWith:(INKWallet *)wallet store:(INKWalletStore *)store {
+    if (![store walletExists]) [self saveACompleteWalletIn:store];
+    INKAppDelegate *app = (INKAppDelegate *)[[UIApplication sharedApplication] delegate];
+    UINavigationController *original = app.navigationController;
+    INKMainViewController *main = [[INKMainViewController alloc] init];
+    main.wallet = wallet;
+    UINavigationController *nav = app.navigationController = [[UINavigationController alloc] init];
+    nav.viewControllers = @[[[INKUnlockViewController alloc] init], main];
+    [self addTeardownBlock:^{ app.navigationController = original; }];
+    [app somebodyIsThere]; // by the clock of this test
+    return nav;
+}
+
+- (INKWallet *)openWallet {
+    return [[INKWallet alloc] initFromMnemonic:kINKTestValidSeed password:@""];
+}
+
+- (void)assertIsLocked:(UINavigationController *)nav wallet:(INKWallet *)wallet {
+    XCTAssertEqual(nav.viewControllers.count, (NSUInteger)1);
+    [self assertCanBeUsed:nav.topViewController];
+    XCTAssertNil(wallet.primaryAddress, @"Closed");
+}
+
+- (void)testTheUnlockedAppLocksAfterFiveMinutesWithoutATouch {
+    INKStandInForIOS *ios = [self standInForIOS];
+    // The class that iOS calls for each touch, on the keyboard and on questions too.
+    Method send = class_getInstanceMethod([UIApplication class], @selector(sendEvent:));
+    IMP original = method_setImplementation(send, imp_implementationWithBlock(^(id me, id event) { (void)me; (void)event; }));
+    [self addTeardownBlock:^{ method_setImplementation(send, original); }];
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        __block NSTimeInterval now = 1000.0;
+        [self useAsNow:&now];
+        INKWallet *wallet = [self openWallet];
+        UINavigationController *nav = [self unlockedAppWith:wallet store:store];
+        NSArray *unlocked = nav.viewControllers;
+        [[UIApplication sharedApplication] sendEvent:[[INKTouchEvent alloc] init]];
+        [ios.tasks removeAllObjects];
+        [self let:299 passOn:&now];
+        XCTAssertEqualObjects(nav.viewControllers, unlocked);
+        [[UIApplication sharedApplication] sendEvent:[[INKTouchEvent alloc] init]];
+        [self let:299 passOn:&now];
+        XCTAssertEqualObjects(nav.viewControllers, unlocked);
+        XCTAssertNotNil(wallet.primaryAddress);
+        XCTAssertEqualObjects(ios.tasks, @[]);
+        [self let:1 passOn:&now];
+        [self assertIsLocked:nav wallet:wallet];
+        [self waitForTheEndOfTheTask:ios];
+        XCTAssertEqualObjects(ios.tasks, (@[kBegun, kEnded]), @"The same way as in the background");
+
+        // There is nothing to lock now.
+        UIViewController *unlock = nav.topViewController;
+        [self let:2000 passOn:&now];
+        XCTAssertEqual(nav.topViewController, unlock);
+    }];
+}
+
+- (void)testTheAppLooksByItselfWhetherItIsIdle {
+    INKAppDelegate *app = (INKAppDelegate *)[[UIApplication sharedApplication] delegate];
+    NSTimer *timer = [app valueForKey:@"idleTimer"];
+    XCTAssertTrue(timer.isValid);
+    XCTAssertLessThanOrEqual(timer.timeInterval, 5.0);
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        __block NSTimeInterval now = 1000.0;
+        [self useAsNow:&now];
+        INKWallet *wallet = [self openWallet];
+        UINavigationController *nav = [self unlockedAppWith:wallet store:store];
+        [self let:200 passOn:&now];
+        [app applicationDidBecomeActive:[UIApplication sharedApplication]];
+        [self let:299 passOn:&now];
+        XCTAssertEqual(nav.viewControllers.count, (NSUInteger)2, @"The five minutes began again");
+        now += 1;
+        [timer fire];
+        [self assertIsLocked:nav wallet:wallet];
+    }];
+}
+
+// A wallet that is not saved yet would be lost, and so would typed words.
+- (void)testNothingLocksBeforeAWalletIsSaved {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        [self saveACompleteWalletIn:store];
+        __block NSTimeInterval now = 1000.0;
+        [self useAsNow:&now];
+        INKAppDelegate *app = (INKAppDelegate *)[[UIApplication sharedApplication] delegate];
+        UINavigationController *original = app.navigationController;
+        for (Class screen in @[[INKUnlockViewController class], [INKWelcomeViewController class],
+                [INKCreateWalletViewController class], [INKImportMnemonicViewController class],
+                [INKSetPassphraseViewController class]]) {
+            UIViewController *vc = [[screen alloc] init];
+            app.navigationController = [[UINavigationController alloc] initWithRootViewController:vc];
+            [self let:1000 passOn:&now];
+            XCTAssertEqual(app.navigationController.topViewController, vc, @"%@", screen);
+        }
+        app.navigationController = original;
+    }];
+}
+
+// The wallet is stored by then. Whoever finds the phone would have the seed.
+- (void)testTheWordsAndTheFirstPairingCodeOfANewWalletLockToo {
+    for (NSNumber *pairing in @[@NO, @YES]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            [self saveACompleteWalletIn:store];
+            __block NSTimeInterval now = 1000.0;
+            [self useAsNow:&now];
+            INKAppDelegate *app = (INKAppDelegate *)[[UIApplication sharedApplication] delegate];
+            UINavigationController *original = app.navigationController;
+            [self addTeardownBlock:^{ app.navigationController = original; }];
+            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:INKBackupUnconfirmedKey];
+            INKMnemonicBackupViewController *backup = [[INKMnemonicBackupViewController alloc] init];
+            NSMutableString *seed = [kINKTestValidSeed mutableCopy];
+            backup.mnemonic = seed;
+            UINavigationController *nav = app.navigationController =
+                [[UINavigationController alloc] initWithRootViewController:backup];
+            [app somebodyIsThere]; // by the clock of this test
+            XCTAssertNotNil(backup.view);
+            UIViewController *shown = backup;
+            if (pairing.boolValue) {
+                [self tap:@"I've Written It Down" in:backup];
+                shown = nav.topViewController;
+                [self waitForTheCodeOf:shown];
+            }
+            [shown viewWillAppear:NO];
+            NSArray *before = nav.viewControllers;
+            [self let:599 passOn:&now];
+            XCTAssertEqualObjects(nav.viewControllers, before);
+            [[INKScreenAwake timer] fire]; // after 10 minutes
+            [self let:299 passOn:&now];
+            XCTAssertEqualObjects(nav.viewControllers, before);
+            XCTAssertEqual(seed.length > 0, !pairing.boolValue);
+            [self let:6 passOn:&now];
+            [self assertIsLocked:nav wallet:nil];
+            // This stack is in no window, so nothing but the notification reaches the screen.
+            XCTAssertEqual(seed.length, (NSUInteger)0);
+            if (!pairing.boolValue) XCTAssertNil([self labelIn:backup containing:@"washing"]);
+            XCTAssertEqual([self backupIsUnconfirmed], !pairing.boolValue);
+        }];
+    }
+}
+
+// Whoever finds the locked phone could otherwise say that the owner has the words.
+- (void)testTheQuestionAboutTheBackupGoesWhenTheAppLocks {
+    INKAppDelegate *app = (INKAppDelegate *)[[UIApplication sharedApplication] delegate];
+    NSMutableArray *alerts = [self recordAlertViews];
+    NSMutableArray *cleared = [NSMutableArray array], *dismissed = [NSMutableArray array];
+    [self recordClearedDelegates:cleared dismissals:dismissed of:alerts];
+    INKStandInForIOS *ios = [self standInForIOS];
+    for (NSNumber *background in @[@NO, @YES]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            NSTimeInterval now = 1000.0;
+            [self useAsNow:&now];
+            [[NSUserDefaults standardUserDefaults] setBool:YES forKey:INKBackupUnconfirmedKey];
+            INKWallet *wallet = [self openWallet];
+            UINavigationController *nav = [self unlockedAppWith:wallet store:store];
+            [app askAboutUnconfirmedBackup];
+            UIAlertView *question = alerts.lastObject;
+            XCTAssertEqual(question.delegate, (id)app, @"Precondition");
+            [cleared removeAllObjects];
+            [dismissed removeAllObjects];
+            if (background.boolValue) {
+                [self goToTheBackground:ios];
+                [self comeBack:ios];
+            } else {
+                [self let:306 passOn:&now];
+            }
+            [self assertIsLocked:nav wallet:wallet];
+            XCTAssertEqualObjects(dismissed, @[question]);
+            XCTAssertTrue([cleared containsObject:question]);
+            XCTAssertTrue([self backupIsUnconfirmed]);
+
+            // One that has been answered is gone already.
+            wallet = [self openWallet];
+            nav = [self unlockedAppWith:wallet store:store];
+            [app askAboutUnconfirmedBackup];
+            XCTAssertNotEqual(alerts.lastObject, question, @"Asked again");
+            [app alertView:alerts.lastObject clickedButtonAtIndex:0];
+            [dismissed removeAllObjects];
+            if (background.boolValue) {
+                [self goToTheBackground:ios];
+                [self comeBack:ios];
+            } else {
+                [self let:306 passOn:&now];
+            }
+            [self assertIsLocked:nav wallet:wallet];
+            XCTAssertEqualObjects(dismissed, @[]);
+        }];
+    }
+}
+
+/// Until the thread that a pairing or export screen starts has shown its result. The
+/// lock waits while the wallet works, but the clock of these tests runs through minutes
+/// in no time. Looking at +[INKWallet isWorking] would not do: the thread may not have
+/// begun yet.
+- (void)waitForTheCodeOf:(UIViewController *)vc {
+    if ([vc isKindOfClass:[INKExportViewKeyViewController class]]) {
+        XCTAssertNotNil([self pairingPayloadIn:vc]);
+    } else if ([vc isKindOfClass:NSClassFromString(@"INKExportKeyImagesViewController")]) {
+        XCTAssertTrue([self waitUntil:^BOOL{
+            return ![[[vc valueForKey:@"frameCounterLabel"] text] isEqual:@"Generating…"];
+        } timeout:30.0]);
+    }
+    XCTAssertTrue([self waitUntil:^BOOL{ return ![INKWallet isWorking]; } timeout:30.0]);
+}
+
+- (void)testTheFiveMinutesBeginAfterACameraACodeOrTheWordsAndNoSoonerThanTheirOwnTenMinutes {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        __block NSTimeInterval now = 1000.0;
+        [self useAsNow:&now];
+        NSArray *screens = @[@"INKExportViewKeyViewController", @"INKScanTransactionViewController",
+            @"INKImportOutputsViewController", @"INKExportKeyImagesViewController", @"INKBroadcastViewController", @"words"];
+        for (NSString *name in screens) {
+            for (NSNumber *runsOut in @[@NO, @YES]) {
+                INKWallet *wallet = [self openWallet];
+                UINavigationController *nav = [self unlockedAppWith:wallet store:store];
+                UIViewController *vc = nil;
+                INKSettingsViewController *settings = nil;
+                if ([name isEqual:@"words"]) {
+                    settings = [[INKSettingsViewController alloc] init];
+                    [nav pushViewController:settings animated:NO];
+                    XCTAssertNotNil(settings.view);
+                    [settings showReadOnlyMnemonic:kINKTestValidSeed];
+                } else {
+                    vc = [[NSClassFromString(name) alloc] init];
+                    if ([name hasPrefix:@"INKExport"]) [vc setValue:wallet forKey:@"wallet"];
+                    [nav pushViewController:vc animated:NO];
+                    XCTAssertNotNil(vc.view);
+                    [vc viewWillAppear:NO];
+                    [self waitForTheCodeOf:vc];
+                }
+                NSUInteger screensBefore = nav.viewControllers.count;
+                XCTAssertTrue([self staysAwake], @"%@", name);
+                [self let:599 passOn:&now];
+                XCTAssertEqual(nav.viewControllers.count, screensBefore, @"%@", name);
+                XCTAssertNotNil(wallet.primaryAddress, @"%@", name);
+                if (runsOut.boolValue) {
+                    [[INKScreenAwake timer] fire]; // after 10 minutes
+                } else {
+                    [vc viewWillDisappear:NO];
+                    [settings clearMnemonicDisplay];
+                }
+                [self let:299 passOn:&now];
+                XCTAssertEqual(nav.viewControllers.count, screensBefore, @"%@", name);
+                [self let:6 passOn:&now];
+                [self assertIsLocked:nav wallet:wallet];
+                [vc viewWillDisappear:NO];
+                [settings clearMnemonicDisplay];
+            }
+        }
+    }];
+}
+
+- (void)testTheAppDoesNotLockWhileTheWalletWorks {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        __block NSTimeInterval now = 1000.0;
+        [self useAsNow:&now];
+        INKHeldWallet *wallet = [[INKHeldWallet alloc] initFromMnemonic:kINKTestValidSeed password:@""];
+        UINavigationController *nav = [self unlockedAppWith:wallet store:store];
+        XCTAssertTrue([wallet holdACall]);
+        [self let:1000 passOn:&now];
+        XCTAssertEqual(nav.viewControllers.count, (NSUInteger)2);
+        XCTAssertTrue([wallet letGo], @"And looking does not wait");
+        [self let:299 passOn:&now];
+        XCTAssertEqual(nav.viewControllers.count, (NSUInteger)2);
+        [self let:6 passOn:&now];
+        [self assertIsLocked:nav wallet:wallet];
+    }];
+}
+
+- (void)testTheAppDoesNotLockWhileSettingsWorksWithThePassphrase {
+    NSMutableArray *alerts = [self recordAlerts];
+    for (NSNumber *tag in @[@100, @200, @202]) {
+        [self withTemporaryStore:^(INKWalletStore *store) {
+            __block NSTimeInterval now = 1000.0;
+            [self useAsNow:&now];
+            INKWallet *wallet = [self openWallet];
+            UINavigationController *nav = [self unlockedAppWith:wallet store:store];
+            INKSettingsViewController *vc = [[INKSettingsViewController alloc] init];
+            [nav pushViewController:vc animated:NO];
+            XCTAssertNotNil(vc.view);
+            if (tag.integerValue == 202) {
+                [self answer:200 with:@"oldpass12" on:vc];
+                [self answer:201 with:@"newpass12" on:vc];
+            }
+            dispatch_semaphore_t go = dispatch_semaphore_create(0);
+            __block BOOL hold = YES;
+            [self beforeEachKeyDerivation:^(NSData *salt) {
+                (void)salt;
+                if (hold) dispatch_semaphore_wait(go, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+                hold = NO;
+            }];
+            UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"" message:@"" delegate:nil
+                cancelButtonTitle:@"Cancel" otherButtonTitles:@"Next", nil];
+            alert.alertViewStyle = UIAlertViewStyleSecureTextInput;
+            alert.tag = tag.integerValue;
+            [alert textFieldAtIndex:0].text = tag.integerValue == 202 ? @"newpass12" : @"oldpass12";
+            [(id<UIAlertViewDelegate>)vc alertView:alert clickedButtonAtIndex:1];
+            [self let:1000 passOn:&now];
+            XCTAssertEqual(nav.topViewController, vc, @"%@", tag);
+            dispatch_semaphore_signal(go);
+            XCTAssertTrue([self waitForSettingsBackgroundWork:vc]);
+            XCTAssertEqual([self labelIn:nav.topViewController containing:@"washing"] != nil, tag.integerValue == 100);
+            if (tag.integerValue == 202) XCTAssertTrue([alerts.lastObject hasPrefix:@"Passphrase Changed"], @"%@", alerts);
+            [vc clearMnemonicDisplay];
+            [self let:306 passOn:&now];
+            [self assertIsLocked:nav wallet:wallet];
+        }];
+    }
+}
+
+// Nobody has answered for five minutes, and the decrypted seed waits for the answer.
+- (void)testTheLockClosesAQuestionOfSettingsAndDropsAnUnfinishedChange {
+    NSMutableArray *alerts = [self recordAlertViews];
+    NSMutableArray *cleared = [NSMutableArray array], *dismissed = [NSMutableArray array];
+    NSMutableArray *secrets = [self recordDecryptedSecrets];
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        __block NSTimeInterval now = 1000.0;
+        [self useAsNow:&now];
+        INKWallet *wallet = [self openWallet];
+        UINavigationController *nav = [self unlockedAppWith:wallet store:store];
+        INKSettingsViewController *vc = [[INKSettingsViewController alloc] init];
+        [nav pushViewController:vc animated:NO];
+        XCTAssertNotNil(vc.view);
+        [secrets removeAllObjects];
+        [self askQuestion:202 on:vc];
+        UIAlertView *open = alerts.lastObject;
+        XCTAssertEqual(open.tag, 202, @"Precondition");
+        XCTAssertGreaterThan([secrets.firstObject length], (NSUInteger)0, @"Precondition");
+        [self recordClearedDelegates:cleared dismissals:dismissed of:alerts];
+        [self let:306 passOn:&now];
+        [self assertIsLocked:nav wallet:wallet];
+        XCTAssertEqualObjects(dismissed, @[open]);
+        XCTAssertTrue([cleared containsObject:open]);
+        for (NSString *secret in secrets) XCTAssertEqual(secret.length, (NSUInteger)0);
+        XCTAssertEqualObjects([store loadMnemonicWithPassphrase:@"oldpass12"], kINKTestValidSeed);
+    }];
+}
+
+- (void)testTheLockDropsATransactionUnderReview {
+    [self withTemporaryStore:^(INKWalletStore *store) {
+        __block NSTimeInterval now = 1000.0;
+        [self useAsNow:&now];
+        __block NSUInteger disposals = 0;
+        SEL dispose = NSSelectorFromString(@"disposeOfUnsignedTx:");
+        Method method = class_getClassMethod([INKWallet class], dispose);
+        void (*original)(id, SEL, void *) = (void (*)(id, SEL, void *))method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^(id cls, void *tx) {
+            disposals++;
+            original(cls, dispose, tx);
+        }));
+        [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+        INKWallet *wallet = [self openWallet];
+        UINavigationController *nav = [self unlockedAppWith:wallet store:store];
+        INKReviewTransactionViewController *review = [[INKReviewTransactionViewController alloc] init];
+        review.wallet = wallet;
+        review.urPayload = kINKSignableTxUR;
+        [nav pushViewController:review animated:NO];
+        XCTAssertNotNil(review.view);
+        XCTAssertTrue([self waitUntil:^BOOL{ return [self buttonTitled:@"Sign & Seal" in:review].enabled; } timeout:30.0]);
+        XCTAssertEqual(disposals, (NSUInteger)0);
+        // Comparing an address takes longer than the minute that README advises for the
+        // phone's own lock. Inkan's five minutes count all the same.
+        XCTAssertTrue([self staysAwake]);
+        XCTAssertFalse([INKScreenAwake isAwake]);
+        [self let:299 passOn:&now];
+        XCTAssertEqual(nav.topViewController, review);
+        [self let:7 passOn:&now];
+        [self assertIsLocked:nav wallet:wallet];
+        XCTAssertFalse([self staysAwake]);
+        XCTAssertEqual(disposals, (NSUInteger)1);
+        XCTAssertTrue([self waitUntil:^BOOL{ return [review valueForKey:@"loadedTransaction"] == nil; } timeout:5.0]);
+        XCTAssertEqual(disposals, (NSUInteger)1);
+    }];
 }
 
 @end

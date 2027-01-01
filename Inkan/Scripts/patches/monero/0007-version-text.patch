@@ -1,0 +1,26 @@
+The build says which version text goes into the library.
+
+Monero writes "0.18.5.3-" and the short ID of the last commit into the library. Here
+that commit is made during the build, by monero_c's apply_patches.sh, with the time and
+the git name of whoever builds. So the text, and with it the hash of the library, was
+another one in every checkout. monero-c-common.sh now gives the text in
+SOURCE_VERSION_TAG: the commit of Monero that the patches start from, and "-patched".
+Without that setting everything is as before.
+
+Follows no upstream change. Keep it when the pin moves.
+
+diff --git a/cmake/Version.cmake b/cmake/Version.cmake
+--- a/cmake/Version.cmake
++++ b/cmake/Version.cmake
+@@ -32,7 +32,10 @@ function (write_version tag)
+ endfunction ()
+ 
+ find_package(Git QUIET)
+-if ("$Format:$" STREQUAL "")
++if (SOURCE_VERSION_TAG)
++  set(VERSION_IS_RELEASE "false")
++  write_version("${SOURCE_VERSION_TAG}")
++elseif ("$Format:$" STREQUAL "")
+   # We're in a tarball; use hard-coded variables.
+   set(VERSION_IS_RELEASE "true")
+   write_version("release")

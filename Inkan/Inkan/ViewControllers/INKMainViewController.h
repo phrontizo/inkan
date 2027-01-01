@@ -19,4 +19,10 @@
 /// pairing screen says that it is not the stored one.
 @property (nonatomic, assign) BOOL restoreHeightUnknown;
 
+/// How many wrong or interrupted passphrases were counted before the one that
+/// opened the wallet, and no main screen has shown yet. Set before pushing.
+@property (nonatomic, assign) NSInteger attemptsBeforeUnlock;
+/// Called once, when this screen has appeared with that number.
+@property (nonatomic, copy) void (^attemptsWereShown)(void);
+
 @end

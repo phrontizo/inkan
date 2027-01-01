@@ -12,6 +12,7 @@ static const void *kOverlayKey = &kOverlayKey;
 @interface INKImportOutputsViewController () <INKQRScannerDelegate>
 @property (nonatomic, strong) INKQRScannerController *scanner;
 @property (nonatomic, strong) UIView                 *targetingFrame;
+@property (nonatomic, strong) UILabel                *instructionLabel;
 @property (nonatomic, strong) UIProgressView         *progressBar;
 @property (nonatomic, strong) UILabel                *statusLabel;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
@@ -24,7 +25,8 @@ static const void *kOverlayKey = &kOverlayKey;
     if ([error rangeOfString:@"export_outputs all"].length > 0) {
         return @"In Cake Wallet, choose Outputs (all), then scan again.";
     }
-    NSString *message = @"Could not import outputs. Please try scanning again.";
+    NSString *message = [INKWallet scanningAgainMayHelpAfter:error]
+        ? @"Could not import outputs. Please try scanning again." : @"Could not import outputs.";
     return error.length > 0 ? [NSString stringWithFormat:@"%@\n\n%@", message, error] : message;
 }
 
@@ -62,16 +64,15 @@ static const void *kOverlayKey = &kOverlayKey;
     [self.view addSubview:self.targetingFrame];
 
     // Instruction label
-    UILabel *instrLabel = [[UILabel alloc] init];
-    instrLabel.text = @"Point at animated QR code from Cake Wallet";
-    instrLabel.font = [UIFont systemFontOfSize:14.0];
-    instrLabel.textColor = [UIColor whiteColor];
-    instrLabel.textAlignment = NSTextAlignmentCenter;
-    instrLabel.numberOfLines = 2;
-    instrLabel.frame = CGRectMake(margin,
-                                   CGRectGetMinY(self.targetingFrame.frame) - 52.0,
-                                   width - margin * 2.0, 40.0);
-    [self.view addSubview:instrLabel];
+    self.instructionLabel = [[UILabel alloc] init];
+    self.instructionLabel.font = [UIFont systemFontOfSize:14.0];
+    self.instructionLabel.textAlignment = NSTextAlignmentCenter;
+    self.instructionLabel.numberOfLines = 2;
+    self.instructionLabel.frame = CGRectMake(margin,
+                                             CGRectGetMinY(self.targetingFrame.frame) - 52.0,
+                                             width - margin * 2.0, 40.0);
+    [self.view addSubview:self.instructionLabel];
+    [self showInstruction];
 
     // Progress bar
     self.progressBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
@@ -95,6 +96,11 @@ static const void *kOverlayKey = &kOverlayKey;
         initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge];
     self.spinner.center = self.targetingFrame.center;
     [self.view addSubview:self.spinner];
+}
+
+- (void)showInstruction {
+    self.instructionLabel.text = @"Point at animated QR code from Cake Wallet";
+    self.instructionLabel.textColor = [UIColor whiteColor];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -150,8 +156,16 @@ static const void *kOverlayKey = &kOverlayKey;
     }
 }
 
+- (void)scannerDidRefuseTooManyParts {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.instructionLabel.text = INKTooManyPartsMessage;
+        self.instructionLabel.textColor = [INKTheme accentColor];
+    });
+}
+
 - (void)scannerDidUpdateProgress:(float)progress {
     dispatch_async(dispatch_get_main_queue(), ^{
+        [self showInstruction]; // in place of INKTooManyPartsMessage
         [self.progressBar setProgress:progress animated:YES];
     });
 }

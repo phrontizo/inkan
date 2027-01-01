@@ -2,7 +2,9 @@
 #import <CommonCrypto/CommonCrypto.h>
 #import <objc/runtime.h>
 #import "INKSecureStorage.h"
+#import "INKSecurityUtils.h"
 #import "INKOldFormat.h"
+#import "INKFreedMemory.h"
 
 // Expose private deriveSubKeysFromMaster: for testing (Issue 405)
 @interface INKSecureStorage (Testing)
@@ -671,6 +673,142 @@ static NSData *INKWithMark(NSData *data, uint8_t mark) {
     XCTAssertNil([INKSecureStorage saltOfRecord:[NSData data]]);
     XCTAssertNil([INKSecureStorage saltOfRecord:INKDataFromHex(kINKOldKeysFile)]);
     XCTAssertNil([INKSecureStorage saltOfRecord:[INKSecureStorage encryptData:INKTextData(@"text") withDeviceKey:@"key"]]);
+}
+
+#pragma mark - INKZeroString
+
+/// Strings that Foundation keeps with 8 bits to a character, and with 16.
+- (NSArray *)variousSecrets {
+    return @[kINKFileSeed, @"caf\u00e9 au lait", @"\u043f\u0430\u0440\u043e\u043b\u044c 2026", @"horse \U0001F40E battery"];
+}
+
+// A string that is empty afterwards proves nothing: its characters may still be in a
+// buffer that has been given back.
+- (void)testZeroStringLeavesTheSecretInNoBuffer {
+    // The ways in which the app makes a string that holds a secret.
+    NSDictionary *ways = @{
+        @"copy": ^NSMutableString *(NSString *text, NSData *bytes) { (void)bytes; return [text mutableCopy]; },
+        @"bytes": ^NSMutableString *(NSString *text, NSData *bytes) { (void)text; return INKSecretString(bytes.bytes, bytes.length); },
+    };
+    for (NSString *secret in [self variousSecrets]) {
+        NSData *bytes = INKTextData(secret);
+        for (NSString *way in ways) {
+            NSMutableString *(^make)(NSString *, NSData *) = ways[way];
+            XCTAssertEqualObjects(INKFreedWith(@[secret], ^{
+                NSMutableString *text = make(secret, bytes);
+                XCTAssertTrue([text isEqualToString:secret]);
+                INKZeroString(text);
+                XCTAssertEqual(text.length, (NSUInteger)0);
+            }), @[], @"%@, %@", way, secret);
+            // The watch would have seen it.
+            XCTAssertGreaterThan(INKFreedWith(@[secret], ^{ (void)make(secret, bytes); }).count, (NSUInteger)0,
+                                 @"%@, %@", way, secret);
+        }
+    }
+}
+
+- (void)testSecretStringFromBytes {
+    for (NSString *text in [[self variousSecrets] arrayByAddingObject:@""]) {
+        NSData *bytes = INKTextData(text);
+        XCTAssertEqualObjects(INKSecretString(bytes.bytes, bytes.length), text);
+    }
+    XCTAssertEqualObjects(INKSecretString("abcdef", 3), @"abc");
+    XCTAssertEqualObjects(INKSecretString("abc\0def", 7), @"abc");
+    XCTAssertEqualObjects(INKSecretString(NULL, 0), @"");
+    XCTAssertNil(INKSecretString("\xff\xfe", 2));
+    XCTAssertNil(INKSecretString("caf\xc3", 4)); // half a character at the end
+}
+
+// The key of the wallet on a phone was made from the bytes that dataUsingEncoding: gave.
+- (void)testSecretBytesAreThoseOfTheEncoding {
+    for (NSString *text in [[self variousSecrets] arrayByAddingObjectsFromArray:@[@"", @"a\0b", @"e\u0301"]]) {
+        NSData *expected = [text dataUsingEncoding:NSUTF8StringEncoding];
+        XCTAssertEqualObjects(INKSecretBytes(text, NO), expected, @"%@", text);
+        XCTAssertEqualObjects(INKSecretBytes([text mutableCopy], NO), expected, @"%@", text);
+        NSMutableData *terminated = [expected mutableCopy];
+        [terminated increaseLengthBy:1];
+        XCTAssertEqualObjects(INKSecretBytes(text, YES), terminated, @"%@", text);
+    }
+    unichar half = 0xD83D;
+    NSString *broken = [NSString stringWithCharacters:&half length:1];
+    XCTAssertNil([broken dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertNil(INKSecretBytes(broken, NO));
+    XCTAssertNil(INKSecretBytes(broken, YES));
+    XCTAssertNil(INKSecretBytes(nil, NO));
+}
+
+#pragma mark - Secrets in JSON
+
+- (void)testJSONWithSecretsIsWhatFoundationWrites {
+    NSString *capitals = kINKFileViewKey.uppercaseString;
+    for (NSDictionary *object in @[
+        @{@"viewKey": kINKFileViewKey, @"spendKey": kINKFileSpendKey, @"address": kINKFileAddress, @"height": @3123456},
+        @{@"viewKey": kINKFileViewKey, @"spendKey": kINKFileViewKey},   // the same twice
+        @{@"viewKey": capitals, @"note": kINKFileSpendKey},             // one that is not named
+        @{@"viewKey": [kINKFileViewKey substringFromIndex:1], @"spendKey": [kINKFileViewKey stringByAppendingString:@"0"]},
+        @{@"viewKey": @"\"quoted\" / caf\u00e9", @"spendKey": @7},
+        @{@"spendKey": @{@"viewKey": kINKFileViewKey}},
+        @{},
+    ]) {
+        for (NSNumber *options in @[@0, @(NSJSONWritingPrettyPrinted)]) {
+            NSData *expected = [NSJSONSerialization dataWithJSONObject:object options:options.unsignedIntegerValue error:nil];
+            NSMutableData *json = INKJSONWithSecrets(object, @[@"viewKey", @"spendKey"], options.unsignedIntegerValue);
+            // The order of the names may differ from one dictionary to another.
+            XCTAssertEqual(json.length, expected.length);
+            XCTAssertEqualObjects([NSJSONSerialization JSONObjectWithData:json options:0 error:nil], object);
+            // Read by the app: also what Foundation wrote, as in the files of older versions.
+            XCTAssertEqualObjects(INKObjectFromJSONWithSecrets(json, @[@"viewKey", @"spendKey"]), object);
+            XCTAssertEqualObjects(json, [NSMutableData dataWithLength:json.length]);
+            XCTAssertEqualObjects(INKObjectFromJSONWithSecrets([expected mutableCopy], @[@"viewKey", @"spendKey"]), object);
+        }
+    }
+}
+
+- (void)testSecretsFromJSONCanBeOverwritten {
+    for (NSString *key in @[kINKFileViewKey, @"short"]) {
+        NSMutableData *json = INKJSONWithSecrets(@{@"viewKey": key}, @[@"viewKey"], 0);
+        NSString *read = INKObjectFromJSONWithSecrets(json, @[@"viewKey"])[@"viewKey"];
+        XCTAssertEqualObjects(read, key);
+        INKZeroString(read);
+        XCTAssertEqualObjects(read, @"");
+    }
+}
+
+// The store adds a height to a record that has none. That must not depend on Foundation
+// giving a dictionary that can be changed: nobody has looked whether iOS 7 always does.
+- (void)testWhatIsReadFromJSONCanBeChanged {
+    Method method = class_getClassMethod([NSJSONSerialization class], @selector(JSONObjectWithData:options:error:));
+    id (*original)(id, SEL, NSData *, NSJSONReadingOptions, NSError **) =
+        (id (*)(id, SEL, NSData *, NSJSONReadingOptions, NSError **))method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^id(id me, NSData *data, NSJSONReadingOptions options, NSError **error) {
+        (void)options;
+        return original(me, @selector(JSONObjectWithData:options:error:), data, 0, error);
+    }));
+    [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+    for (NSDictionary *object in @[@{}, @{@"viewKey": kINKFileViewKey}, @{@"viewKey": @"short"}]) {
+        NSMutableData *json = [[NSJSONSerialization dataWithJSONObject:object options:0 error:nil] mutableCopy];
+        NSMutableDictionary *read = INKObjectFromJSONWithSecrets(json, @[@"viewKey"]);
+        XCTAssertEqualObjects(read, object);
+        XCTAssertNoThrow(read[@"restoreHeight"] = @0);
+    }
+}
+
+- (void)testJSONThatIsNoDictionaryGivesNothing {
+    NSString *start = [NSString stringWithFormat:@"{\"viewKey\":\"%@\"", kINKFileViewKey];
+    for (NSString *text in @[@"", @"{", start, [start stringByAppendingString:@"}}"], @"[1]", @"\"text\"",
+                             [NSString stringWithFormat:@"[%@}]", start]]) {
+        NSMutableData *json = [INKTextData(text) mutableCopy];
+        XCTAssertNil(INKObjectFromJSONWithSecrets(json, @[@"viewKey"]), @"%@", text);
+        XCTAssertEqualObjects(json, [NSMutableData dataWithLength:json.length]);
+    }
+}
+
+- (void)testZeroStringLeavesAStringThatCannotBeChangedAlone {
+    NSString *constant = @"constant";
+    INKZeroString(constant);
+    XCTAssertEqualObjects(constant, @"constant");
+    INKZeroString([NSMutableString string]);
+    INKZeroString(nil);
 }
 
 @end

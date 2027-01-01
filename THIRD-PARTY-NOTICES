@@ -61,14 +61,18 @@ Not in the app
 Changes made to these components
 
   monero_c applies its own 21 patches to Monero (patches/monero in monero_c).
-  Inkan adds six patches, in Inkan/Scripts/patches/:
+  Inkan adds ten patches, in Inkan/Scripts/patches/:
 
     monero_c/0001-empty-vector-to-string.patch
     monero_c/0002-unsigned-transaction-dispose.patch
+    monero_c/0003-add-system-entropy.patch
     monero/0001-armv7-no-tls-lmdb-member.patch
     monero/0002-ur-decode-errors.patch
     monero/0003-open-without-a-file.patch
     monero/0004-refused-outputs-import.patch
+    monero/0005-change-address.patch
+    monero/0006-offline-from-the-start.patch
+    monero/0007-version-text.patch
 
   The files in Inkan/Scripts/patches/ are under the licence of the component
   each one changes.
@@ -78,9 +82,9 @@ Changes made to these components
   under Monero's licence (section 1).
 
   monero_wallet2_api_c.h and monero_checksum.h in Inkan/Libraries/build/include/
-  are copies of monero_c's headers, the first with the change that
-  0002-unsigned-transaction-dispose.patch makes. They are under monero_c's
-  licence, LGPL-3.0 (section 2).
+  are copies of monero_c's headers, the first with the changes that
+  0002-unsigned-transaction-dispose.patch and 0003-add-system-entropy.patch
+  make. They are under monero_c's licence, LGPL-3.0 (section 2).
 
   The dependencies are built by SimplyBS (https://github.com/mrcyjanek/simplybs,
   commit 9b1e86953fde), which patches libsodium, Unbound and ZeroMQ (its

@@ -1,0 +1,32 @@
+#!/bin/sh
+# dpkg runs this once the files are gone.
+#
+#   remove                     dpkg remembers the version, and preinst gets it
+#   purge                      dpkg forgets it
+#   upgrade, failed-upgrade, abort-install, abort-upgrade, disappear ...
+#
+# The wallet belongs to the user and not to the package, so that nothing here
+# touches it, not even at a purge.
+set -e
+
+case "$1" in
+remove)
+    su -c uicache mobile || true
+    cat <<END
+
+Inkan has been removed. If there was a wallet in it, that has not been erased:
+its encrypted files are still on this phone. To use it again, install the
+version you had last, or a later one. To erase it, do that too, then open
+Settings in Inkan and tap Wipe Wallet.
+
+END
+    ;;
+purge)
+    cat <<END
+
+A wallet that was in Inkan has not been erased. While it is there, do not
+install an older version of Inkan than the version you had last.
+
+END
+    ;;
+esac

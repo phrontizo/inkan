@@ -136,25 +136,16 @@ cmake_build "$HOST_ABI" STATIC \
 
 echo ""
 echo "=== Combining static archives ==="
-ARCHIVES=()
-while IFS= read -r archive; do
-    ARCHIVES+=("$archive")
-done < <(find "$CMAKE_BUILD_DIR" -name '*.a' | sort)
-if [ ${#ARCHIVES[@]} -eq 0 ]; then
-    echo "ERROR: no static archives found under $CMAKE_BUILD_DIR"
-    exit 1
-fi
-printf '  %s\n' "${ARCHIVES[@]#$CMAKE_BUILD_DIR/}"
 COMBINED="$OUTPUT_DIR/lib/libmonero_wallet2_api_c.a"
 NEW_COMBINED="$CMAKE_BUILD_DIR/combined/libmonero_wallet2_api_c.a"
-mkdir -p "$(dirname "$NEW_COMBINED")"
-xcrun libtool -static -no_warning_for_no_symbols -o "$NEW_COMBINED" "${ARCHIVES[@]}"
+combine_archives "$NEW_COMBINED" "$CMAKE_BUILD_DIR"
 
 echo ""
 echo "=== Checking the archives the app links ==="
 DEP_LIBS="$("$SCRIPT_DIR/archive-manifest.sh" list | grep -v "/libmonero_wallet2_api_c.a$")"
 python3 "$SCRIPT_DIR/check_armv7_archives.py" "$NEW_COMBINED" $DEP_LIBS \
     || die "the archives failed the checks above; $COMBINED was not replaced"
+check_version_text "$NEW_COMBINED"
 
 mkdir -p "$OUTPUT_DIR/lib"
 mv -f "$NEW_COMBINED" "$COMBINED"

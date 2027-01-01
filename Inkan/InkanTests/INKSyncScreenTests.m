@@ -8,6 +8,7 @@
 #import "INKUnsignedTxFixtures.h"
 #import "INKQRScannerController.h"
 #import "INKURBridge.h"
+#import "INKURFrames.h"
 #import "INKBroadcastViewController.h"
 #import "INKExportKeyImagesViewController.h"
 #import "INKImportOutputsViewController.h"
@@ -49,6 +50,7 @@ static NSString *const kAfterUnlockText =
 /// Records what a scanner reports.
 @interface INKRecordingDelegate : NSObject <INKQRScannerDelegate>
 @property (nonatomic, strong) NSMutableArray *payloads, *progress;
+@property (nonatomic, assign) NSUInteger refusals;
 @end
 @implementation INKRecordingDelegate
 - (instancetype)init {
@@ -62,6 +64,7 @@ static NSString *const kAfterUnlockText =
 - (void)scannerDidDetectQRCode:(NSString *)content { (void)content; }
 - (void)scannerDidCompleteURPayload:(NSString *)fullPayload { [self.payloads addObject:fullPayload]; }
 - (void)scannerDidUpdateProgress:(float)progress { [self.progress addObject:@(progress)]; }
+- (void)scannerDidRefuseTooManyParts { self.refusals++; }
 @end
 
 @interface INKSyncScreenTests : XCTestCase
@@ -317,6 +320,31 @@ static NSString *const kAfterUnlockText =
     }
 }
 
+// What these say does not change when the same code is scanned again.
+- (void)testScanningAgainIsNotAdvisedWhereItCannotHelp {
+    NSArray *errors = @[
+        @"The outputs are in a format that Inkan does not know. Cake Wallet may be newer than this version of Inkan.",
+        @"The outputs need more new subaddresses than Inkan can prepare at once.",
+        @"The outputs would need too much of the phone's memory.",
+        @"Inkan does not recognise one of the outputs. Its subaddress may be too far beyond those used so far.",
+        @"The wallet could not prepare its addresses. Restart Inkan and unlock it again.",
+    ];
+    for (NSString *error in errors) {
+        INKImportOutputsViewController *import = [[INKImportOutputsViewController alloc] init];
+        INKScanTransactionViewController *sign = [[INKScanTransactionViewController alloc] init];
+        import.wallet = sign.wallet = [self refusingWallet:error];
+        for (UIViewController *vc in @[import, sign]) {
+            [self open:vc];
+            [self scan:kOutputsUR on:vc];
+            [self layOut:vc];
+            XCTAssertTrue([self waitUntil:^BOOL{ return [self screen:vc shows:error]; }], @"%@", [self visibleTextIn:vc]);
+            XCTAssertTrue([self screen:vc shows:@"Could not import outputs."], @"%@", [self visibleTextIn:vc]);
+            XCTAssertFalse([self screen:vc shows:@"try scanning again"], @"%@", [self visibleTextIn:vc]);
+            [self assertFitsIPhone4:vc];
+        }
+    }
+}
+
 #pragma mark - Layout while scanning and importing
 
 - (void)testTheSignScreenFitsInEveryState {
@@ -451,6 +479,25 @@ static NSString *const kAfterUnlockText =
 }
 
 - (void)testTheBroadcastScreenDrawsNoQRCodeWithoutASignedTransaction {
+    [self checkTheBroadcastScreen];
+    [self useTheFontsOfIOS7];
+    [self checkTheBroadcastScreen];
+}
+
+/// iOS 7's system font is Helvetica Neue, which is wider than today's.
+- (void)useTheFontsOfIOS7 {
+    NSDictionary *fonts = @{@"systemFontOfSize:": @"HelveticaNeue", @"boldSystemFontOfSize:": @"HelveticaNeue-Medium"};
+    for (NSString *name in fonts) {
+        NSString *font = fonts[name];
+        Method method = class_getClassMethod([UIFont class], NSSelectorFromString(name));
+        IMP original = method_setImplementation(method, imp_implementationWithBlock(^(__unused id me, CGFloat size) {
+            return [UIFont fontWithName:font size:size];
+        }));
+        [self addTeardownBlock:^{ method_setImplementation(method, original); }];
+    }
+}
+
+- (void)checkTheBroadcastScreen {
     for (NSString *payload in @[@"", @"\n", @"ur:xmr-txsigned/1-1/aa"]) {
         INKBroadcastViewController *vc = [[INKBroadcastViewController alloc] init];
         vc.signedPayload = payload;
@@ -462,6 +509,14 @@ static NSString *const kAfterUnlockText =
         XCTAssertEqual([vc valueForKey:@"frameUpdateTimer"] == nil, empty);
         XCTAssertNotNil([self button:@"Done" in:vc]);
         [self assertFitsIPhone4:vc];
+        // A signed transaction stays valid when the hot wallet says that it was not sent.
+        XCTAssertEqual([self screen:vc shows:
+            @"It can still be sent later. If sending failed, check before you sign the same payment again."], !empty);
+        UIView *qr = [vc valueForKey:@"qrView"];
+        XCTAssertEqual(qr.bounds.size.width, 280.0, @"As large as the screen allows");
+        for (UIView *view in [self visibleViewsIn:vc]) {
+            XCTAssertFalse(!empty && CGRectIntersectsRect(view.frame, qr.frame), @"%@", view);
+        }
         [vc viewWillDisappear:NO];
     }
 }
@@ -519,37 +574,56 @@ static NSString *const kAfterUnlockText =
     for (NSString *frame in frames) [scanner processQRContent:frame];
 }
 
+/// The contents of a code of `count` parts of 100 bytes.
+- (NSData *)contentsOfParts:(NSUInteger)count {
+    return [INKURFrames bytes:count * 100];
+}
+
+- (NSArray *)framesOf:(NSString *)type parts:(NSUInteger)count {
+    return [INKURFrames framesOfType:type contents:[self contentsOfParts:count] length:100 count:0];
+}
+
+/// `delegate` has been given one code, of this type and of `count` parts.
+- (void)assert:(INKRecordingDelegate *)delegate got:(NSString *)type parts:(NSUInteger)count {
+    XCTAssertEqual(delegate.payloads.count, (NSUInteger)1);
+    NSString *payload = delegate.payloads.lastObject;
+    XCTAssertTrue([payload hasPrefix:([NSString stringWithFormat:@"ur:%@/", type])], @"%@", payload);
+    XCTAssertEqualObjects([INKURFrames contentsOf:payload], [self contentsOfParts:count]);
+    XCTAssertEqualObjects(delegate.progress.lastObject, @1.0f);
+}
+
+/// The progress after `seen` of `count` parts. The decoder reckons with more
+/// frames than there are parts, as some are usually missed.
+- (void)assert:(INKRecordingDelegate *)delegate hasSeen:(NSUInteger)seen of:(NSUInteger)count {
+    XCTAssertEqualWithAccuracy([delegate.progress.lastObject floatValue], seen / (count * 1.75f), 0.001f);
+}
+
 // The decoder keeps to the first code it sees. Cake Wallet shows one code after
 // the other, so a glimpse of the last one must not lock out the next.
 - (void)testTheScannerChangesOverToAnotherCode {
-    NSDictionary *others = @{
-        @"another type": @[@"ur:xmr-txunsigned/1-3/a", @"ur:xmr-txunsigned/2-3/b", @"ur:xmr-txunsigned/3-3/c"],
-        @"the same type, another number of parts": @[@"ur:xmr-output/1-3/a", @"ur:xmr-output/2-3/b", @"ur:xmr-output/3-3/c"],
-    };
-    for (NSString *what in others) {
+    for (NSString *type in @[@"xmr-txunsigned", @"xmr-output"]) {
         INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
         INKQRScannerController *scanner = [self scannerFor:delegate];
-        [self feed:@[@"ur:xmr-output/1-4/x"] to:scanner];
-        NSArray *frames = others[what];
+        [self feed:@[[self framesOf:@"xmr-output" parts:4][0]] to:scanner];
+        NSArray *frames = [self framesOf:type parts:3];
         [self feed:@[frames[0]] to:scanner];
-        XCTAssertEqualObjects(delegate.progress.lastObject, @0.25f, @"One frame of another code may be a stray");
+        [self assert:delegate hasSeen:1 of:4]; // One frame of another code may be a stray.
         [self feed:@[frames[1]] to:scanner];
-        XCTAssertEqualWithAccuracy([delegate.progress.lastObject floatValue], 2.0f / 3.0f, 0.001f,
-            @"%@: neither of the two is lost", what);
+        [self assert:delegate hasSeen:2 of:3]; // Neither of the two is lost.
         [self feed:@[frames[2]] to:scanner];
-        XCTAssertEqualObjects(delegate.payloads, @[frames[2]], @"%@", what);
+        [self assert:delegate got:type parts:3];
     }
 }
 
 - (void)testAStrayCodeDoesNotDisturbTheOneBeingScanned {
     INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
     INKQRScannerController *scanner = [self scannerFor:delegate];
-    [self feed:@[@"ur:xmr-output/1-3/x", @"ur:xmr-txunsigned/1-3/a", @"ur:xmr-output/2-3/y",
-                 @"ur:xmr-txunsigned/2-3/b", @"ur:not-a-valid-code", @"ur:xmr-txunsigned/3-3/c"] to:scanner];
-    XCTAssertEqualWithAccuracy([delegate.progress.lastObject floatValue], 2.0f / 3.0f, 0.001f);
+    NSArray *frames = [self framesOf:@"xmr-output" parts:3], *strays = [self framesOf:@"xmr-txunsigned" parts:3];
+    [self feed:@[frames[0], strays[0], frames[1], strays[1], @"ur:not-a-valid-code", strays[2]] to:scanner];
+    [self assert:delegate hasSeen:2 of:3];
     XCTAssertEqualObjects(delegate.payloads, @[]);
-    [self feed:@[@"ur:xmr-output/3-3/z"] to:scanner];
-    XCTAssertEqualObjects(delegate.payloads, @[@"ur:xmr-output/3-3/z"]);
+    [self feed:@[frames[2]] to:scanner];
+    [self assert:delegate got:@"xmr-output" parts:3];
 }
 
 // A decoder takes nothing more once it is complete, so the second look at a code
@@ -557,47 +631,145 @@ static NSString *const kAfterUnlockText =
 - (void)testTheScannerChangesOverToACodeWithASinglePart {
     INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
     INKQRScannerController *scanner = [self scannerFor:delegate];
-    [self feed:@[@"ur:xmr-output/1-4/x", @"ur:xmr-txunsigned/whole"] to:scanner];
+    NSString *whole = [INKURFrames codeOfType:@"xmr-txunsigned" contents:[self contentsOfParts:1]];
+    [self feed:@[[self framesOf:@"xmr-output" parts:4][0], whole] to:scanner];
     XCTAssertEqualObjects(delegate.payloads, @[], @"One look may be a stray");
-    [self feed:@[@"ur:xmr-txunsigned/whole"] to:scanner];
-    XCTAssertEqualObjects(delegate.payloads, @[@"ur:xmr-txunsigned/whole"]);
+    [self feed:@[whole] to:scanner];
+    [self assert:delegate got:@"xmr-txunsigned" parts:1];
+}
+
+// The decoder has room for a limited number of mixtures of parts. When it is
+// used up without a whole, the scanner starts again.
+- (void)testTheScannerStartsAgainAfterTooManyMixtures {
+    INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
+    INKQRScannerController *scanner = [self scannerFor:delegate];
+    NSArray *mixtures = [INKURFrames mixturesWithoutTheFirstPartOfType:@"xmr-output" contents:[self contentsOfParts:50]
+                                                                length:100 count:INKURMaximumMixtures + 2];
+    [self feed:[mixtures subarrayWithRange:NSMakeRange(0, INKURMaximumMixtures + 1)] to:scanner];
+    XCTAssertEqualWithAccuracy([delegate.progress.lastObject floatValue], 0.99f, 0.001f);
+    [self feed:@[mixtures.lastObject] to:scanner];
+    [self assert:delegate hasSeen:2 of:50];
+    [self feed:[self framesOf:@"xmr-output" parts:50] to:scanner];
+    [self assert:delegate got:@"xmr-output" parts:50];
+}
+
+- (void)testMixturesOfALongCodeDoNotDisturbItsParts {
+    INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
+    INKQRScannerController *scanner = [self scannerFor:delegate];
+    NSUInteger count = INKURMaximumPartsForMixtures + 1;
+    NSArray *frames = [INKURFrames framesOfType:@"xmr-output" contents:[self contentsOfParts:count] length:100 count:count + 9];
+    [self feed:@[frames[0], frames[1]] to:scanner];
+    [self feed:[frames subarrayWithRange:NSMakeRange(count, 9)] to:scanner];
+    [self assert:delegate hasSeen:2 of:count];
+    XCTAssertEqual(delegate.refusals, (NSUInteger)0);
+    [self feed:[frames subarrayWithRange:NSMakeRange(2, count - 2)] to:scanner];
+    [self assert:delegate got:@"xmr-output" parts:count];
+}
+
+// A screen takes the report as a sign that the code can be read.
+- (void)testTheScannerReportsProgressOnlyForAFrameItTook {
+    INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
+    INKQRScannerController *scanner = [self scannerFor:delegate];
+    NSArray *frames = [self framesOf:@"xmr-output" parts:3], *others = [self framesOf:@"xmr-txunsigned" parts:4];
+    [self feed:@[@"ur:not-a-valid-code", frames[0]] to:scanner];
+    XCTAssertEqual(delegate.progress.count, (NSUInteger)1);
+    [self feed:@[@"ur:not-a-valid-code", others[0], [self frameOfTooManyParts]] to:scanner];
+    XCTAssertEqual(delegate.progress.count, (NSUInteger)1);
+    [self feed:@[frames[0]] to:scanner]; // the same again
+    XCTAssertEqual(delegate.progress.count, (NSUInteger)2);
+    [self feed:@[others[1], others[2]] to:scanner]; // the second of them changes over
+    XCTAssertEqual(delegate.progress.count, (NSUInteger)3);
+    [self assert:delegate hasSeen:2 of:4];
 }
 
 - (void)testStartingAgainForgetsTheOtherCode {
     INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
     INKQRScannerController *scanner = [self scannerFor:delegate];
-    [self feed:@[@"ur:xmr-output/1-4/x", @"ur:xmr-txunsigned/1-2/a"] to:scanner];
+    NSString *first = [self framesOf:@"xmr-output" parts:4][0];
+    NSArray *others = [self framesOf:@"xmr-txunsigned" parts:2];
+    [self feed:@[first, others[0]] to:scanner];
     [scanner startScanning];
-    [self feed:@[@"ur:xmr-output/1-4/x", @"ur:xmr-txunsigned/2-2/b"] to:scanner];
+    [self feed:@[first, others[1]] to:scanner];
     XCTAssertEqualObjects(delegate.payloads, @[]);
-    XCTAssertEqualObjects(delegate.progress.lastObject, @0.25f);
+    [self assert:delegate hasSeen:1 of:4];
 }
 
 - (void)testAPlainQRCodeIsIgnored {
     INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
     INKQRScannerController *scanner = [self scannerFor:delegate];
-    [self feed:@[@"https://example.com", @"ur:xmr-output/1-2/a", @"some text", @"ur:xmr-output/2-2/b"] to:scanner];
-    XCTAssertEqualObjects(delegate.payloads, @[@"ur:xmr-output/2-2/b"]);
+    NSArray *frames = [self framesOf:@"xmr-output" parts:2];
+    [self feed:@[@"https://example.com", frames[0], @"some text", frames[1]] to:scanner];
+    [self assert:delegate got:@"xmr-output" parts:2];
 }
 
 - (void)testACompleteCodeThatCannotBeReadStartsAgain {
-    Method method = class_getInstanceMethod([INKURBridge class], @selector(resultURString));
-    typedef NSString *(*Result)(id, SEL);
-    Result original = (Result)method_getImplementation(method);
-    __block int refusals = 1;
-    method_setImplementation(method, imp_implementationWithBlock(^NSString *(id me) {
-        return refusals-- > 0 ? nil : original(me, @selector(resultURString));
-    }));
-    [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
-
     INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
     INKQRScannerController *scanner = [self scannerFor:delegate];
-    [self feed:@[@"ur:xmr-output/1-2/a", @"ur:xmr-output/2-2/b"] to:scanner];
+    [self feed:[INKURFrames framesWithAWrongChecksumOfType:@"xmr-output" contents:[self contentsOfParts:2] length:100]
+            to:scanner];
     XCTAssertEqualObjects(delegate.payloads, @[]);
     XCTAssertEqualObjects(delegate.progress.lastObject, @0.0f);
     XCTAssertTrue(self.scanning);
-    [self feed:@[@"ur:xmr-output/1-2/a", @"ur:xmr-output/2-2/b"] to:scanner];
-    XCTAssertEqualObjects(delegate.payloads, @[@"ur:xmr-output/2-2/b"]);
+    [self feed:[self framesOf:@"xmr-output" parts:2] to:scanner];
+    [self assert:delegate got:@"xmr-output" parts:2];
+}
+
+/// A frame of a code of one part more than Inkan takes.
+- (NSString *)frameOfTooManyParts {
+    NSArray *frames = [INKURFrames framesOfType:@"xmr-output" contents:[INKURFrames bytes:(INKURMaximumParts + 1) * 10]
+                                         length:10 count:1];
+    XCTAssertTrue([INKURBridge hasTooManyParts:frames[0]]);
+    return frames[0];
+}
+
+- (void)testTheScannerReportsACodeOfTooManyParts {
+    INKRecordingDelegate *delegate = [[INKRecordingDelegate alloc] init];
+    INKQRScannerController *scanner = [self scannerFor:delegate];
+    NSArray *frames = [self framesOf:@"xmr-output" parts:3];
+    [self feed:@[frames[0], [self frameOfTooManyParts], [self frameOfTooManyParts]] to:scanner];
+    XCTAssertEqual(delegate.refusals, (NSUInteger)2);
+    [self assert:delegate hasSeen:1 of:3];
+    [self feed:@[frames[1], frames[2]] to:scanner];
+    [self assert:delegate got:@"xmr-output" parts:3];
+    XCTAssertEqual(delegate.refusals, (NSUInteger)2);
+}
+
+- (void)testTheScreensSayThatACodeHasTooManyParts {
+    NSString *reason = [NSString stringWithFormat:@"This code is too long for Inkan:\nit has more than %lu parts.",
+        (unsigned long)INKURMaximumParts];
+    NSArray *frames = [self framesOf:@"xmr-output" parts:3];
+    for (Class screenClass in @[[INKScanTransactionViewController class], [INKImportOutputsViewController class]]) {
+        UIViewController *vc = [[screenClass alloc] init];
+        [vc setValue:[self refusingWallet:nil] forKey:@"wallet"];
+        [self open:vc];
+        NSString *instruction = screenClass == [INKScanTransactionViewController class]
+            ? kAfterUnlockText : @"Point at animated QR code from Cake Wallet";
+        XCTAssertTrue([self screen:vc shows:instruction], @"Precondition");
+        INKQRScannerController *scanner = [vc valueForKey:@"scanner"];
+        [scanner processQRContent:[self frameOfTooManyParts]];
+        XCTAssertTrue([self waitUntil:^BOOL{ return [self screen:vc shows:reason]; }], @"%@", [self visibleTextIn:vc]);
+        [self layOut:vc];
+        [self assertFitsIPhone4:vc];
+        XCTAssertTrue(self.scanning);
+
+        // It stays until a frame of another code is accepted.
+        [scanner processQRContent:@"ur:not-a-valid-code"];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+        XCTAssertTrue([self screen:vc shows:reason]);
+        [scanner processQRContent:frames[0]];
+        XCTAssertTrue([self waitUntil:^BOOL{ return ![self screen:vc shows:reason]; }]);
+        XCTAssertTrue([self screen:vc shows:instruction], @"%@", [self visibleTextIn:vc]);
+
+        // The same with a part of the other code scanned already.
+        [scanner processQRContent:[self frameOfTooManyParts]];
+        XCTAssertTrue([self waitUntil:^BOOL{ return [self screen:vc shows:reason]; }]);
+        [scanner processQRContent:@"ur:not-a-valid-code"];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+        XCTAssertTrue([self screen:vc shows:reason], @"%@", [self visibleTextIn:vc]);
+        [scanner processQRContent:frames[1]];
+        XCTAssertTrue([self waitUntil:^BOOL{ return ![self screen:vc shows:reason]; }]);
+        XCTAssertTrue([self screen:vc shows:instruction], @"%@", [self visibleTextIn:vc]);
+    }
 }
 
 // The simulator has no camera.

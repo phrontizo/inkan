@@ -1,0 +1,51 @@
+#!/bin/sh
+# dpkg runs this before it unpacks the package. make-deb.py fills in the version.
+#
+#   install [OLD-VERSION]     OLD-VERSION if the package was removed, not purged
+#   upgrade OLD-VERSION
+#   abort-upgrade VERSION     the later VERSION could not be installed after all
+set -e
+
+case "$1" in
+install|upgrade) ;;
+*) exit 0 ;;
+esac
+
+# deploy.sh may have copied an app that dpkg knows nothing of
+key='<key>CFBundleShortVersionString</key>'
+copied="$(cat /Applications/Inkan.app/Info.plist 2>/dev/null || true)"
+case "$copied" in
+*"$key"*"<string>"*"</string>"*)
+    copied="${copied#*"$key"}"
+    copied="${copied#*"<string>"}"
+    copied="${copied%%"</string>"*}" ;;
+*)
+    copied= ;;
+esac
+
+for there in "$2" "$copied"; do
+    [ -n "$there" ] || continue
+    # Also stops if dpkg cannot compare the two
+    if ! dpkg --compare-versions "$there" le "@VERSION@"; then
+        cat >&2 <<END
+
+This phone has, or had, Inkan $there. This package holds version @VERSION@.
+Nothing has been changed.
+
+An older version may not be able to read your wallet. It would then count even
+the right passphrase as wrong, and erase the wallet at the tenth attempt.
+Install Inkan $there or a later version.
+
+If you must go back, have the 25 words of your wallet on paper. In the newer
+Inkan open Settings and tap Wipe Wallet. Then run these as root:
+    dpkg --purge com.phrontizo.inkan
+    rm -rf /Applications/Inkan.app
+After that you can install this package, and import the wallet from its words.
+
+END
+        exit 1
+    fi
+done
+
+# End the app if it runs
+killall Inkan 2>/dev/null || true

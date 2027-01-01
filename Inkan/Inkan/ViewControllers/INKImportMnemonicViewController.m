@@ -12,11 +12,50 @@
 #import "../Crypto/INKBuildConfig.h"
 #endif
 
+/// The box for the words of a seed. They can be typed, pasted and selected, but not
+/// get from here to the pasteboard, which every program on the phone can read and
+/// which iOS keeps when the app has ended.
+@interface INKSeedTextView : UITextView
+/// Call this when the text has changed: words that have just been pasted are then no
+/// longer needed on the pasteboard.
+- (void)emptyPasteboardAfterPaste;
+@end
+
+@interface INKSeedTextView ()
+@property (nonatomic, assign) BOOL pasting;
+@end
+
+@implementation INKSeedTextView
+
+/// The menu of iOS has more entries than UIResponderStandardEditActions names, and
+/// not the same ones in each version. So only what is known to be harmless is there.
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+    if (action != @selector(paste:) && action != @selector(select:) && action != @selector(selectAll:)) return NO;
+    return [super canPerformAction:action withSender:sender];
+}
+
+// Should anything call these without asking first.
+- (void)copy:(id)sender { (void)sender; }
+- (void)cut:(id)sender { (void)sender; }
+
+- (void)paste:(id)sender {
+    self.pasting = YES;
+    [super paste:sender]; // newer versions of iOS read the pasteboard after this
+}
+
+- (void)emptyPasteboardAfterPaste {
+    if (!self.pasting) return;
+    self.pasting = NO;
+    [UIPasteboard generalPasteboard].items = @[];
+}
+
+@end
+
 @interface INKImportMnemonicViewController () <UITextViewDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UILabel *instructionLabel;
 @property (nonatomic, strong) UILabel *heightLabel;
-@property (nonatomic, strong) UITextView *mnemonicTextView;
+@property (nonatomic, strong) INKSeedTextView *mnemonicTextView;
 /// A block height or a YYYY-MM-DD date.
 @property (nonatomic, strong) UITextField *heightField;
 @property (nonatomic, strong) UILabel *errorLabel;
@@ -25,7 +64,6 @@
 @property (nonatomic, strong) UILabel *statusLabel;
 /// To be called once the wallet the keys are derived with is closed.
 @property (atomic, copy) void (^giveTimeBack)(void);
-@property (nonatomic, strong) NSMutableString *validatedMnemonic;
 @property (nonatomic, assign) uint64_t validatedHeight;
 /// 0 while it is down.
 @property (nonatomic, assign) CGFloat keyboardHeight;
@@ -56,7 +94,11 @@
     self.instructionLabel = instruction;
 
     // Mnemonic text view
-    self.mnemonicTextView = [[UITextView alloc] init];
+    self.mnemonicTextView = [[INKSeedTextView alloc] init];
+    // Dragging the words out, on versions of iOS that have it. iOS 7 does not.
+    if ([self.mnemonicTextView respondsToSelector:NSSelectorFromString(@"textDragInteraction")]) {
+        [self.mnemonicTextView setValue:@NO forKeyPath:@"textDragInteraction.enabled"];
+    }
     self.mnemonicTextView.font = [INKTheme monoFont];
     self.mnemonicTextView.textColor = [INKTheme textColor];
     self.mnemonicTextView.backgroundColor = [INKTheme inputBackgroundColor];
@@ -152,6 +194,7 @@
 }
 
 - (void)textViewDidChange:(UITextView *)textView {
+    [self.mnemonicTextView emptyPasteboardAfterPaste];
     [self colourWordsWhileEditing:textView.isFirstResponder];
     [self showCursor];
 }
@@ -172,7 +215,8 @@
 
 /// Leaves no word on the screen, in the attributed text or for undo to restore.
 - (void)eraseWords {
-    UITextView *words = self.mnemonicTextView;
+    INKSeedTextView *words = self.mnemonicTextView;
+    [words emptyPasteboardAfterPaste];
     [words.textStorage setAttributes:[self plainAttributes] range:NSMakeRange(0, words.textStorage.length)];
     words.text = @"";
     [words.undoManager removeAllActions];
@@ -298,19 +342,16 @@
     // being typed until the user types or moves the cursor again.
     [self colourWordsWhileEditing:NO];
 
-    NSString *raw = [self.mnemonicTextView.text
-                     stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSArray *words = [raw componentsSeparatedByCharactersInSet:
-                      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    // Filter empty strings that result from multiple spaces
-    NSPredicate *nonempty = [NSPredicate predicateWithFormat:@"length > 0"];
-    words = [words filteredArrayUsingPredicate:nonempty];
+    // Read where the text view keeps it: its text property would be one more copy.
+    NSUInteger count = 0;
+    NSMutableString *typed = INKSeedWithSingleSpaces(self.mnemonicTextView.textStorage.string, &count);
 
     // A Monero seed is exactly 25 words (24 data words and a checksum word).
-    if (words.count != 25) {
+    if (count != 25) {
+        INKZeroString(typed);
         [self showError:[NSString stringWithFormat:
                          @"Expected 25 words, found %lu.",
-                         (unsigned long)words.count]];
+                         (unsigned long)count]];
         return;
     }
 
@@ -320,12 +361,12 @@
     INKRestoreHeightError heightError = INKParseRestoreHeight(
         self.heightField.text, INK_BUILD_RESTORE_HEIGHT, [NSDate date], &height);
     if (heightError != INKRestoreHeightErrorNone) {
+        INKZeroString(typed);
         [self showError:INKRestoreHeightErrorMessage(heightError)];
         return;
     }
 
     self.errorLabel.hidden = YES;
-    self.validatedMnemonic = [[words componentsJoinedByString:@" "] mutableCopy];
     self.validatedHeight = height;
 
     // Show spinner while deriving keys
@@ -353,23 +394,25 @@
 
     // Derive keys on a thread with 4MB stack — monero_c's crypto
     // operations overflow the default 512KB stack on iPhone 4.
-    // Capture validatedMnemonic on main thread and pass via object: to avoid
-    // reading a nonatomic property from the background thread (issue 558).
-    NSString *mnemonic = self.validatedMnemonic;
+    // The seed belongs to that thread alone, which may still have to wait for another
+    // wallet's call after this screen has been left. UIKit's copies of what was typed are
+    // out of reach.
     self.giveTimeBack = [INKBackgroundTime beginIn:[UIApplication sharedApplication]];
     NSThread *deriveThread = [[NSThread alloc] initWithTarget:self
                                                      selector:@selector(deriveKeysOnThread:)
-                                                       object:mnemonic];
+                                                       object:typed];
     deriveThread.stackSize = 4 * 1024 * 1024;  // 4MB
     [deriveThread start];
 }
 
-- (void)deriveKeysOnThread:(NSString *)mnemonic {
+/// Overwrites `typed`.
+- (void)deriveKeysOnThread:(NSMutableString *)typed {
     @autoreleasepool {
     BOOL seedRejected = NO;
-    INKWallet *wallet = [[INKWallet alloc] initFromMnemonic:mnemonic
+    INKWallet *wallet = [[INKWallet alloc] initFromMnemonic:typed
                                                    password:@""
                                                seedRejected:&seedRejected];
+    INKZeroString(typed);
     // Only a seed that monero_c refused may be called invalid. Otherwise the
     // user would doubt a good backup.
     NSString *problem = seedRejected
@@ -377,11 +420,12 @@
         : @"Could not open the wallet. The recovery phrase was not found to be wrong. "
           @"Try again, or restart Inkan.";
     NSString *address = wallet.primaryAddress;
-    // mutableCopy ensures INKZeroString can overwrite the backing buffer.
-    // wallet properties return immutable NSString via [NSString stringWithUTF8String:];
-    // without mutableCopy, INKZeroString would be a no-op (issue 530).
-    NSMutableString *viewKey = [wallet.secretViewKey mutableCopy];
-    NSMutableString *spendKey = [wallet.secretSpendKey mutableCopy];
+    // Not what was typed: monero_c takes a word by its first letters, and these words
+    // are copied by hand one day, perhaps for a wallet that wants them in full.
+    // The next screen takes the three over and overwrites them.
+    NSMutableString *mnemonic = wallet.mnemonic;
+    NSMutableString *viewKey = wallet.secretViewKey;
+    NSMutableString *spendKey = wallet.secretSpendKey;
     [wallet close];
     self.giveTimeBack();
 
@@ -393,12 +437,11 @@
         self.mnemonicTextView.editable = YES;
         self.heightField.enabled = YES;
 
-        if (!address || address.length == 0) {
+        if (address.length == 0 || mnemonic.length == 0) {
             [self showError:problem];
+            INKZeroString(mnemonic);
             INKZeroString(viewKey);
             INKZeroString(spendKey);
-            INKZeroString(self.validatedMnemonic);
-            self.validatedMnemonic = nil;
             return;
         }
 
@@ -410,14 +453,6 @@
         vc.restoreHeight = self.validatedHeight;
         vc.isImporting = YES;
         [self.navigationController pushViewController:vc animated:YES];
-
-        // Zero block-captured key material now that copy-properties
-        // hold independent copies.
-        INKZeroString(address);
-        INKZeroString(viewKey);
-        INKZeroString(spendKey);
-        INKZeroString(self.validatedMnemonic);
-        self.validatedMnemonic = nil;
     });
     }
 }
@@ -427,8 +462,6 @@
     [self eraseWords];
     // The height belongs to that seed; left behind, it could be wrong for the next.
     self.heightField.text = @"";
-    INKZeroString(self.validatedMnemonic);
-    self.validatedMnemonic = nil;
 }
 
 - (void)dealloc {

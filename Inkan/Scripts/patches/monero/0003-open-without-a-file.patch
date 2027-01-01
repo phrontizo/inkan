@@ -25,6 +25,9 @@ wallet keeps the size it had, so that the next call tries again.
 Follows no upstream change. Keep it when the pin moves, as long as the app gives
 monero_c no path, and check every user of m_cache_key, get_ringdb_key() and
 generate_genesis() again.
+Then build and run Scripts/check-open-without-a-file.cpp, which
+compares the genesis block and the key of the ring database with those of a wallet that
+has a file.
 
 diff --git a/src/cryptonote_core/cryptonote_tx_utils.cpp b/src/cryptonote_core/cryptonote_tx_utils.cpp
 index 2b234a1..c75788a 100644

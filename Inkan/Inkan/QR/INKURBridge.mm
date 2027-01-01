@@ -2,8 +2,6 @@
 //  INKURBridge.mm
 //  Inkan
 //
-//  Objective-C++ implementation bridging bc-ur C++ library.
-//
 
 #import "INKURBridge.h"
 
@@ -11,113 +9,113 @@
 #include "ur-encoder.hpp"
 #include "ur-decoder.hpp"
 #include "ur.hpp"
-#include "bytewords.hpp"
 
+#include <set>
 #include <string>
-#include <vector>
+#include <strings.h>
 
 using namespace ur;
 
-// Helper: parse a UR string "ur:type/payload" into a UR object
-static UR parseURString(const std::string &urString) {
-    // UR format: "ur:type/payload" where payload is Bytewords-encoded CBOR
-    // For multi-part: "ur:type/seq-num-total/payload"
-    // The URDecoder handles multi-part parsing, but for encoding we need
-    // to extract the type and CBOR data.
+const NSUInteger INKURMaximumParts = 5000;
+const NSUInteger INKURMaximumPartsForMixtures = 50;
+const NSUInteger INKURMaximumMixtures = 150;
 
-    // Find the type
-    size_t colonPos = urString.find(':');
-    if (colonPos == std::string::npos) {
-        return UR("bytes", {});
-    }
-    std::string afterScheme = urString.substr(colonPos + 1);
-    size_t slashPos = afterScheme.find('/');
-    if (slashPos == std::string::npos) {
-        return UR("bytes", {});
-    }
-    std::string type = afterScheme.substr(0, slashPos);
-    std::string payload = afterScheme.substr(slashPos + 1);
+/// The length of a part of the result, in bytes of the contents. monero_c copies
+/// the rest of a part for each of its bytes, and the rest of the text for each
+/// part, so neither one long part nor thousands of short ones are good.
+static const size_t kResultPartLength = 1000;
 
-    // Decode Bytewords payload to get CBOR bytes
-    auto cbor = Bytewords::decode(Bytewords::style::minimal, payload);
-    return UR(type, cbor);
+typedef NS_ENUM(NSInteger, INKURPartKind) {
+    INKURPartInvalid,
+    INKURPartWithoutNumbers, // a code of one part
+    INKURPartWithNumbers,
+    INKURPartMixture, // of several parts
+    INKURPartOfTooMany,
+};
+
+/// Reads the number at `at`: digits 0 to 9, and no zero in front. Leaves `at`
+/// after it. A number above `limit` is limit + 1. 0 if there is none.
+static uint64_t readNumber(const std::string &text, size_t &at, uint64_t limit) {
+    if (at >= text.size() || text[at] == '0') return 0;
+    uint64_t number = 0;
+    for (; at < text.size() && text[at] >= '0' && text[at] <= '9'; at++) {
+        number = number > limit ? limit + 1 : number * 10 + (uint64_t)(text[at] - '0');
+    }
+    return number > limit ? limit + 1 : number;
+}
+
+/// Looks at a frame's form, "ur:type/number-total/letters" or "ur:type/letters",
+/// before the decoder does. The decoder also takes numbers with signs, spaces
+/// and other characters around them, and skips empty places between slashes, so
+/// a check that is less strict could read another total than the decoder.
+/// `number` is set for a part with numbers and for a mixture.
+static INKURPartKind kindOfPart(const std::string &text, uint64_t &number) {
+    size_t slash = text.find('/');
+    if (slash == std::string::npos || slash + 1 == text.size()) return INKURPartInvalid;
+    if (slash < 4 || strncasecmp(text.c_str(), "ur:", 3) != 0) return INKURPartInvalid;
+    size_t at = slash + 1, second = text.find('/', at);
+    if (second == std::string::npos) return INKURPartWithoutNumbers;
+    number = readNumber(text, at, UINT32_MAX);
+    if (number == 0 || number > UINT32_MAX || text[at] != '-') return INKURPartInvalid;
+    uint64_t total = readNumber(text, ++at, INKURMaximumParts);
+    if (total == 0 || at != second) return INKURPartInvalid;
+    if (second + 1 == text.size() || text.find('/', second + 1) != std::string::npos) return INKURPartInvalid;
+    if (total > INKURMaximumParts) return INKURPartOfTooMany;
+    if (number <= total) return INKURPartWithNumbers;
+    return total > INKURMaximumPartsForMixtures ? INKURPartInvalid : INKURPartMixture;
 }
 
 @interface INKURBridge ()
 {
-    URDecoder *_decoder;
+    URDecoder _decoder;
+    std::set<uint64_t> _mixtures; // the numbers of those that the decoder has taken
 }
 @end
 
 @implementation INKURBridge
 
-+ (NSArray *)splitURString:(NSString *)urString maxFragmentLength:(NSUInteger)maxLength {
-    if (!urString || urString.length == 0) return @[];
-
-    const char *utf8 = [urString UTF8String]; // NULL if it cannot be encoded
-    if (!utf8) return @[urString];
-    std::string str = utf8;
-
-    // If this is already a short UR that fits in one QR, return as-is
-    if (str.length() <= maxLength + 20) {
-        return @[urString];
-    }
-
-    try {
-        UR ur = parseURString(str);
-        UREncoder encoder(ur, (size_t)maxLength);
-
-        NSMutableArray *parts = [NSMutableArray array];
-        size_t seqLen = encoder.seq_len();
-        // Generate 3x parts for fountain code redundancy
-        size_t totalParts = seqLen * 3;
-        for (size_t i = 0; i < totalParts; i++) {
-            std::string part = encoder.next_part();
-            [parts addObject:[NSString stringWithUTF8String:part.c_str()]];
-        }
-        return parts;
-    } catch (...) {
-        // If parsing fails, return the original string as single frame
-        return @[urString];
-    }
-}
-
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        _decoder = new URDecoder();
-    }
-    return self;
++ (BOOL)hasTooManyParts:(NSString *)urPart {
+    const char *utf8 = [urPart UTF8String]; // NULL if it cannot be encoded
+    uint64_t number = 0;
+    return utf8 && kindOfPart(utf8, number) == INKURPartOfTooMany;
 }
 
 - (BOOL)receivePart:(NSString *)urPart {
-    if (!_decoder || !urPart) return NO;
-    const char *utf8 = [urPart UTF8String]; // NULL if it cannot be encoded
+    const char *utf8 = [urPart UTF8String];
     if (!utf8) return NO;
     try {
         std::string part = utf8;
-        return _decoder->receive_part(part);
+        uint64_t number = 0;
+        INKURPartKind kind = kindOfPart(part, number);
+        if (kind == INKURPartInvalid || kind == INKURPartOfTooMany) return NO;
+        if (kind != INKURPartMixture) return _decoder.receive_part(part);
+        if (_mixtures.size() >= INKURMaximumMixtures && _mixtures.count(number) == 0) return NO;
+        if (!_decoder.receive_part(part)) return NO;
+        _mixtures.insert(number);
+        return YES;
     } catch (...) {
         return NO;
     }
 }
 
 - (BOOL)isComplete {
-    if (!_decoder) return NO;
-    return _decoder->is_complete();
+    return _decoder.is_complete();
 }
 
 - (NSString *)resultURString {
-    if (!_decoder || !_decoder->is_complete()) return nil;
+    if (!_decoder.is_success()) return nil;
     try {
-        if (!_decoder->is_success()) return nil;
-        UR ur = _decoder->result_ur();
-
-        // Encode back to UR string: "ur:type/bytewords"
-        std::string type = ur.type();
-        auto cbor = ur.cbor();
-        std::string payload = Bytewords::encode(Bytewords::style::minimal, cbor);
-        std::string result = "ur:" + type + "/" + payload;
+        const UR &ur = _decoder.result_ur();
+        // The encoder cannot divide contents of less than ten bytes.
+        if (ur.cbor().size() <= kResultPartLength) {
+            return [NSString stringWithUTF8String:UREncoder::encode(ur).c_str()];
+        }
+        UREncoder encoder(ur, kResultPartLength);
+        std::string result = encoder.next_part();
+        for (size_t i = 1; i < encoder.seq_len(); i++) {
+            result += '\n';
+            result += encoder.next_part();
+        }
         return [NSString stringWithUTF8String:result.c_str()];
     } catch (...) {
         return nil;
@@ -125,13 +123,8 @@ static UR parseURString(const std::string &urString) {
 }
 
 - (float)progress {
-    if (!_decoder) return 0.0f;
-    return (float)_decoder->estimated_percent_complete();
-}
-
-- (void)dealloc {
-    delete _decoder;
-    _decoder = nullptr;
+    // The decoder knows no progress for a code of one part.
+    return _decoder.is_complete() ? 1.0f : (float)_decoder.estimated_percent_complete();
 }
 
 @end

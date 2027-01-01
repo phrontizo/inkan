@@ -4,6 +4,7 @@
 #import "INKUnlockViewController.h"
 #import "../Theme/INKTheme.h"
 #import "../Storage/INKWalletStore.h"
+#import "../Utilities/INKBackgroundTime.h"
 #import "../Utilities/INKSecurityUtils.h"
 #import "../INKAppDelegate.h"
 
@@ -18,13 +19,16 @@
 @property (nonatomic, assign) BOOL saving;
 @end
 
-// What the saving thread needs. The screen clears its own copies as soon as it
-// is left.
+// What the saving thread needs. The screen hands its secrets over, and gets them
+// back if the save fails.
 @interface INKWalletToSave : NSObject
-@property (nonatomic, strong) NSMutableString *mnemonic, *address, *viewKey, *spendKey, *passphrase;
+@property (nonatomic, strong) NSMutableString *mnemonic, *viewKey, *spendKey, *passphrase;
+@property (nonatomic, copy) NSString *address;
 @property (nonatomic, assign) uint64_t restoreHeight;
 @property (nonatomic, assign) BOOL imported;
 @property (nonatomic, strong) INKWalletStore *store;
+/// To be called on the main thread once the secrets are erased or handed on.
+@property (nonatomic, copy) void (^giveTimeBack)(void);
 @end
 @implementation INKWalletToSave
 @end
@@ -70,19 +74,28 @@
     self.errorLabel.numberOfLines = 0;
     self.errorLabel.hidden = YES;
     self.errorLabel.frame = CGRectMake(margin,
-                                       CGRectGetMaxY(self.confirmField.frame) + 8.0,
-                                       usableW, 40.0);
+                                       CGRectGetMaxY(self.confirmField.frame) + 4.0,
+                                       usableW, 48.0); // three lines
     [self.scrollView addSubview:self.errorLabel];
 
     UIButton *setBtn = [INKTheme primaryButtonWithTitle:@"Set Passphrase"];
     setBtn.frame = CGRectMake(margin,
-                              CGRectGetMaxY(self.errorLabel.frame) + 12.0,
+                              CGRectGetMaxY(self.errorLabel.frame) + 8.0,
                               usableW, 50.0);
     [setBtn addTarget:self
                action:@selector(confirmTapped)
      forControlEvents:UIControlEventTouchUpInside];
     [self.scrollView addSubview:setBtn];
     self.setButton = setBtn;
+
+    UILabel *advice = [[UILabel alloc] init];
+    advice.text = @"Use at least 8 characters. Five or more random words are much harder to guess.";
+    advice.font = [UIFont systemFontOfSize:13.0];
+    advice.textColor = [INKTheme subtitleColor];
+    advice.textAlignment = NSTextAlignmentCenter;
+    advice.numberOfLines = 0;
+    advice.frame = CGRectMake(margin, CGRectGetMaxY(setBtn.frame) + 12.0, usableW, 40.0);
+    [self.scrollView addSubview:advice];
 
     // Shown over the space of the error while the wallet is being saved
     self.savingSpinner = [[UIActivityIndicatorView alloc]
@@ -96,11 +109,11 @@
     CGFloat labelW = ceil([self.savingLabel sizeThatFits:CGSizeMake(usableW, 40.0)].width);
     CGFloat left = floor((width - spinnerW - gap - labelW) / 2.0);
     self.savingSpinner.center = CGPointMake(left + spinnerW / 2.0, CGRectGetMidY(self.errorLabel.frame));
-    self.savingLabel.frame = CGRectMake(left + spinnerW + gap, CGRectGetMinY(self.errorLabel.frame), labelW, 40.0);
+    self.savingLabel.frame = CGRectMake(left + spinnerW + gap, CGRectGetMinY(self.errorLabel.frame), labelW, 48.0);
     self.savingLabel.hidden = YES;
     [self.scrollView addSubview:self.savingLabel];
 
-    self.scrollView.contentSize = CGSizeMake(width, CGRectGetMaxY(setBtn.frame) + 20.0);
+    self.scrollView.contentSize = CGSizeMake(width, CGRectGetMaxY(advice.frame) + 20.0);
 
     // Keyboard notifications to scroll content up
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
@@ -162,16 +175,24 @@
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    // Clear sensitive data from memory as soon as the screen is no longer visible
-    self.mnemonic = nil;
+    [self eraseSecrets];
     self.cachedAddress = nil;
-    self.cachedViewKey = nil;
-    self.cachedSpendKey = nil;
     self.passphraseField.text = @"";
     self.confirmField.text = @"";
 }
 
+/// Not those that are being saved.
+- (void)eraseSecrets {
+    INKZeroString(_mnemonic);
+    INKZeroString(_cachedViewKey);
+    INKZeroString(_cachedSpendKey);
+    _mnemonic = nil;
+    _cachedViewKey = nil;
+    _cachedSpendKey = nil;
+}
+
 - (void)dealloc {
+    [self eraseSecrets]; // a screen that was never shown
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -213,15 +234,18 @@
     [self showSaving:YES];
 
     INKWalletToSave *wallet = [[INKWalletToSave alloc] init];
-    wallet.mnemonic = [self.mnemonic mutableCopy];
-    wallet.address = [self.cachedAddress mutableCopy];
-    wallet.viewKey = [self.cachedViewKey mutableCopy];
-    wallet.spendKey = [self.cachedSpendKey mutableCopy];
-    wallet.passphrase = [pass mutableCopy];
+    wallet.mnemonic = self.mnemonic;
+    wallet.address = self.cachedAddress;
+    wallet.viewKey = self.cachedViewKey;
+    wallet.spendKey = self.cachedSpendKey;
+    wallet.passphrase = [pass mutableCopy]; // UIKit's own are out of reach
+    self.mnemonic = self.cachedViewKey = self.cachedSpendKey = nil;
     wallet.restoreHeight = self.restoreHeight;
     wallet.imported = self.isImporting;
     // The app delegate's shared store instance
     wallet.store = ((INKAppDelegate *)[[UIApplication sharedApplication] delegate]).walletStore;
+
+    wallet.giveTimeBack = [INKBackgroundTime beginIn:[UIApplication sharedApplication]];
 
     // A key derivation with 600,000 iterations: seconds on the iPhone 4.
     NSThread *t = [[NSThread alloc] initWithTarget:self selector:@selector(save:) object:wallet];
@@ -232,36 +256,49 @@
 /// Runs on a background NSThread with 4MB stack.
 - (void)save:(INKWalletToSave *)wallet {
     @autoreleasepool {
-        BOOL saved = [wallet.store saveMnemonic:wallet.mnemonic
-                                        address:wallet.address
-                                        viewKey:wallet.viewKey
-                                       spendKey:wallet.spendKey
-                                  restoreHeight:wallet.restoreHeight
-                                 withPassphrase:wallet.passphrase];
-        if (saved) {
-            // Until the user confirms the backup, each unlock asks about it.
-            [[NSUserDefaults standardUserDefaults] setBool:!wallet.imported forKey:INKBackupUnconfirmedKey];
-            [[NSUserDefaults standardUserDefaults] synchronize];
+        // Until the user confirms the backup of a new wallet, each unlock asks about it.
+        BOOL saved = [wallet.store saveNewMnemonic:wallet.mnemonic
+                                           address:wallet.address
+                                           viewKey:wallet.viewKey
+                                          spendKey:wallet.spendKey
+                                     restoreHeight:wallet.restoreHeight
+                                          backedUp:wallet.imported
+                                    withPassphrase:wallet.passphrase];
+        NSString *problem = nil;
+        if (!saved) {
+            problem = [wallet.store walletExists]
+                ? @"There is a wallet on this phone already. It has not been changed. Restart Inkan."
+                : [wallet.store wipeIsUnfinished] ? INKWipeFailedMessage
+                : @"Failed to save wallet. Check available storage.";
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             [self showSaving:NO];
+            INKZeroString(wallet.passphrase);
             if (saved) {
+                INKZeroString(wallet.viewKey);
+                INKZeroString(wallet.spendKey);
                 [self showNextScreenFor:wallet];
             } else {
-                [self showError:@"Failed to save wallet. Check available storage."];
+                // For another try, or for the end of this screen.
+                self.mnemonic = wallet.mnemonic;
+                self.cachedAddress = wallet.address;
+                self.cachedViewKey = wallet.viewKey;
+                self.cachedSpendKey = wallet.spendKey;
+                [self showError:problem];
             }
-            for (NSString *secret in @[wallet.mnemonic ?: @"", wallet.viewKey ?: @"",
-                                       wallet.spendKey ?: @"", wallet.passphrase ?: @""]) {
-                INKZeroString(secret);
-            }
+            wallet.giveTimeBack();
         });
     }
 }
 
 - (void)showNextScreenFor:(INKWalletToSave *)wallet {
-    if (self.isImporting) {
-        // Import complete — go straight to unlock so the user can open the wallet.
+    // The words of a new wallet are not shown to nobody. They are stored now, and each
+    // unlock says where to find them until the user has confirmed the backup.
+    BOOL inBackground = [UIApplication sharedApplication].applicationState == UIApplicationStateBackground;
+    if (self.isImporting || inBackground) {
+        // Go straight to unlock so the user can open the wallet.
         // Replace the entire nav stack so there's no back into setup.
+        INKZeroString(wallet.mnemonic);
         INKUnlockViewController *unlock = [[INKUnlockViewController alloc] init];
         [self.navigationController setViewControllers:@[unlock] animated:YES];
     } else {

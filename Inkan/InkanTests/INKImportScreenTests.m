@@ -664,7 +664,7 @@ static CGFloat INKLuminance(UIColor *colour) {
     [self show:import];
     [self.words becomeFirstResponder];
     [self type:kShortenedSeed];
-    XCTAssertTrue([[self looks] rangeOfString:@"RRRR"].location != NSNotFound, @"%@", [self looks]);
+    XCTAssertTrue([[self looks] rangeOfString:@"RRRR"].length > 0, @"%@", [self looks]);
     self.heightField.text = @"3123456";
     [[self viewsIn:import.view ofClass:[UIButton class]].firstObject
         sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -820,6 +820,69 @@ static CGFloat INKLuminance(UIColor *colour) {
     XCTAssertEqual(button.contentHorizontalAlignment, UIControlContentHorizontalAlignmentCenter);
     [button layoutIfNeeded];
     XCTAssertEqualWithAccuracy(CGRectGetMidX([self frameOnScreen:button.titleLabel]), kWidth / 2.0, 1.0);
+}
+
+
+#pragma mark - The pasteboard
+
+// Every program on the phone can read it, and iOS keeps it when Inkan is gone.
+- (void)testTheWordsCannotBeCopiedCutOrShared {
+    UITextView *words = [self showImportScreen];
+    UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
+    pasteboard.string = @"something else";
+    [self type:kSeed];
+    words.selectedRange = NSMakeRange(0, 7);
+    // The names with an underline are those of iOS 7's own menu.
+    for (NSString *action in @[@"copy:", @"cut:", @"delete:", @"undo:", @"redo:", @"_share:", @"_define:", @"_promptForReplace:",
+                               @"_addShortcut:", @"_accessibilitySpeak:", @"_accessibilitySpeakLanguageSelection:",
+                               @"_transliterateChinese:", @"_showTextStyleOptions:", @"_translate:", @"_lookup:",
+                               @"toggleBoldface:", @"somethingNew:"]) {
+        XCTAssertFalse([words canPerformAction:NSSelectorFromString(action) withSender:nil], @"%@", action);
+    }
+    [words copy:nil];
+    [words cut:nil];
+    XCTAssertEqualObjects(words.text, kSeed);
+    XCTAssertEqualObjects(pasteboard.string, @"something else");
+    XCTAssertTrue([words canPerformAction:@selector(paste:) withSender:nil]);
+    words.selectedRange = NSMakeRange(3, 0);
+    XCTAssertTrue([words canPerformAction:@selector(selectAll:) withSender:nil]);
+    XCTAssertTrue([words canPerformAction:@selector(select:) withSender:nil]);
+    XCTAssertFalse([UIApplication sharedApplication].applicationSupportsShakeToEdit);
+    XCTAssertEqualObjects([words valueForKeyPath:@"textDragInteraction.enabled"], @NO);
+    pasteboard.items = @[];
+}
+
+- (void)testPastedWordsAreRemovedFromThePasteboard {
+    UITextView *words = [self showImportScreen];
+    UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
+    pasteboard.string = kSeed;
+    [words paste:nil];
+    XCTAssertTrue([self waitUntil:^BOOL{ return words.text.length > 0; }]);
+    XCTAssertEqualObjects(words.text, kSeed);
+    XCTAssertEqual(words.selectedRange.location, kSeed.length);
+    XCTAssertEqualObjects([self looks], @"GGGGGGGGGGGGGGGGGGGGGGGGG");
+    XCTAssertEqual(pasteboard.items.count, (NSUInteger)0);
+    XCTAssertNil(pasteboard.string);
+    [self type:@" more"];
+    XCTAssertTrue([words.text hasSuffix:@"northern more"]);
+}
+
+// Newer versions of iOS read the pasteboard after paste: has returned. The user may
+// leave before that.
+- (void)testLeavingBeforePastedTextArrivesEmptiesThePasteboardToo {
+    UITextView *words = [self showImportScreen];
+    UIPasteboard *pasteboard = [UIPasteboard generalPasteboard];
+    Method method = class_getInstanceMethod([UITextView class], @selector(paste:));
+    IMP original = method_setImplementation(method, imp_implementationWithBlock(^(id me, id sender) { (void)me; (void)sender; }));
+    [self addTeardownBlock:^{ method_setImplementation(method, original); }];
+    pasteboard.string = kSeed;
+    [self.vc viewWillDisappear:NO];
+    XCTAssertEqualObjects(pasteboard.string, kSeed, @"Nothing was pasted here, so it is not ours to empty");
+    [words paste:nil];
+    XCTAssertEqualObjects(words.text, @"", @"Precondition");
+    XCTAssertEqualObjects(pasteboard.string, kSeed, @"Precondition");
+    [self.vc viewWillDisappear:NO];
+    XCTAssertEqual(pasteboard.items.count, (NSUInteger)0);
 }
 
 @end

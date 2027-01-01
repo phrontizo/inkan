@@ -20,6 +20,9 @@ Exits 0 if every check passes; otherwise prints each reason and exits 1.
   the linker leaves bit 0 out.
 - There is no __init_offsets section: iOS 7's dyld would not run the
   initialisers in it.
+- _init_random is among the initialisers. It seeds Monero's random numbers.
+  Without it the app would work as ever, but every new wallet could have the
+  same seed.
 - No symbol is bound lazily, so a missing import stops the launch rather than
   a signing operation.
 - Nothing uses thread-local variables, which iOS 7 does not support on armv7.
@@ -403,6 +406,22 @@ def check_init_offsets(image):
                    % (section.segment, section.name))
 
 
+def check_random_seed(image, summary):
+    seeders = {value | bool(description & N_ARM_THUMB_DEF)
+               for name, kind, description, value in image.symbols()
+               if name == '_init_random' and kind & N_TYPE == N_SECT}
+    called = set()
+    for section in image.sections:
+        if section.flags & 0xff == S_MOD_INIT_FUNC_POINTERS:
+            called.update(struct.unpack_from('<%dI' % (section.size // 4), image.data, section.offset))
+    if not seeders:
+        yield "no symbol _init_random: cannot tell whether Monero's random numbers are seeded"
+    for address in sorted(seeders - called):
+        yield ("_init_random (%#x) is not among the initialisers: Monero's random numbers would not be seeded"
+               % address)
+    summary.append("_init_random, which seeds Monero's random numbers, is among the %d initialisers" % len(called))
+
+
 def check_imports(image, summary):
     libraries, symbols = read_import_list(IMPORT_LIST)
     advice = 'not in %s: iOS 7.1.2 lacks it, or the list needs regenerating (list_ios7_imports.py)' % (
@@ -437,6 +456,7 @@ def check(data):
         problems = list(check_target(image))
         problems += check_thread_locals(image)
         problems += check_init_offsets(image)
+        problems += check_random_seed(image, summary)
         if not image.dyld_info:
             return problems + ['no LC_DYLD_INFO: the pointers and imports cannot be checked'], summary
         problems += check_thumb_bits(image, summary)

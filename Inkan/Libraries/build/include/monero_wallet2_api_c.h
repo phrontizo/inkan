@@ -1046,6 +1046,11 @@ extern ADDAPI void MONERO_cw_WalletListener_resetIsNewTransactionExist(void* cw_
 extern ADDAPI uint64_t MONERO_cw_WalletListener_height(void* cw_walletListener_ptr);
 
 extern ADDAPI void MONERO_free(void* ptr);
+// Mixes 32 bytes from /dev/urandom into the state of Monero's random number generator, so that
+// whoever reads the state later cannot work out the numbers drawn before. The state cannot get
+// worse by it, whatever the bytes are. Returns false, with the state untouched, if the bytes
+// cannot be read.
+extern ADDAPI bool MONERO_addSystemEntropy();
 
 extern ADDAPI const char* MONERO_checksum_wallet2_api_c_h();
 extern ADDAPI const char* MONERO_checksum_wallet2_api_c_cpp();

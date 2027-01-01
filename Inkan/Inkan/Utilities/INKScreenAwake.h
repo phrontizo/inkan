@@ -12,4 +12,12 @@
 + (void)stopFor:(id)owner;
 + (void)stopAll;
 
+/// The same, while somebody reads or compares what is shown. But Inkan's own lock after
+/// five minutes without a touch still applies: isAwake stays NO.
++ (void)startReadingFor:(id)owner;
++ (void)stopReadingFor:(id)owner;
+
+/// Whether anybody has asked for it with startFor: and not stopped yet.
++ (BOOL)isAwake;
+
 @end

@@ -3,6 +3,8 @@
 #import "INKURBridge.h"
 #import <AVFoundation/AVFoundation.h>
 
+NSString *const INKTooManyPartsMessage = @"This code is too long for Inkan:\nit has more than 5000 parts.";
+
 @interface INKQRScannerController () <AVCaptureMetadataOutputObjectsDelegate>
 @property (nonatomic, strong) AVCaptureSession *captureSession;
 @property (nonatomic, strong) AVCaptureVideoPreviewLayer *previewLayer;
@@ -98,10 +100,16 @@
                                   range:NSMakeRange(0, 3)].location == 0);
     if (!isUR) return;
 
+    if ([INKURBridge hasTooManyParts:content]) {
+        self.candidate = nil;
+        [self.delegate scannerDidRefuseTooManyParts];
+        return;
+    }
+
     if ([self.urDecoder receivePart:content]) {
         self.candidate = nil;
-    } else if (![self.urDecoder isComplete]) {
-        [self offerToCandidate:content];
+    } else if (![self offerToCandidate:content]) {
+        return;
     }
 
     if (![self.urDecoder isComplete]) {
@@ -122,16 +130,21 @@
 }
 
 /// Two frames of the same other code in a row, and it takes the place of the
-/// present one. A single one may be a stray.
-- (void)offerToCandidate:(NSString *)frame {
+/// present one. A single one may be a stray. YES if the code has changed over.
+///
+/// The same happens when urDecoder has taken all the mixtures it can: the next
+/// two make a new start.
+- (BOOL)offerToCandidate:(NSString *)frame {
     BOOL second = (self.candidate != nil);
     if (!second) self.candidate = [[INKURBridge alloc] init];
     // Once it is complete, a decoder refuses even the frame that completed it.
     BOOL accepted = [self.candidate receivePart:frame]
         || ([self.candidate isComplete] && [frame isEqualToString:self.candidateFrame]);
     self.candidateFrame = frame;
-    if (accepted && second) self.urDecoder = self.candidate;
+    BOOL changed = accepted && second;
+    if (changed) self.urDecoder = self.candidate;
     if (!accepted || second) self.candidate = nil;
+    return changed;
 }
 
 - (void)viewDidLayoutSubviews {

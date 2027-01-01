@@ -215,7 +215,7 @@ static const uint64_t kEstimateNow = 3841468;
 - (void)testBlankMessageSaysWhatToEnterAndToUseAnEarlierDateIfUnsure {
     NSString *message = INKRestoreHeightErrorMessage(INKRestoreHeightErrorBlank);
     for (NSString *part in @[@"height", @"date the wallet was created", @"unsure", @"earlier date"]) {
-        XCTAssertTrue([message rangeOfString:part].location != NSNotFound, @"%@ not in: %@", part, message);
+        XCTAssertTrue([message rangeOfString:part].length > 0, @"%@ not in: %@", part, message);
     }
 }
 

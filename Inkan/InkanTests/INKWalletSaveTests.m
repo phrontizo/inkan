@@ -1,11 +1,13 @@
 // INKWalletSaveTests.m — wallet.enc and keys.enc change together or not at all,
 // whatever fails while they are saved and wherever the app is stopped.
 #import <XCTest/XCTest.h>
+#import <objc/runtime.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #import "INKBruteForceGuard.h"
 #import "INKOldFormat.h"
+#import "INKSecurityUtils.h"
 #import "INKWalletStore.h"
 
 @interface INKWalletStore (SaveTesting)
@@ -508,6 +510,131 @@ static void (^sAfterStep)(void);
     }
 }
 
+#pragma mark - Protection by the phone's passcode, and backups
+
+/// Records what NSFileManager is asked for until the test ends: [file name, protection
+/// class, size of the file at that moment]. With `fails` it does nothing and says NO.
+- (NSMutableArray *)recordProtection:(BOOL)fails {
+    NSMutableArray *asked = [NSMutableArray array];
+    SEL selector = @selector(setAttributes:ofItemAtPath:error:);
+    Method method = class_getInstanceMethod([NSFileManager class], selector);
+    typedef BOOL (*Set)(id, SEL, NSDictionary *, NSString *, NSError **);
+    Set original = (Set)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(
+        ^BOOL(id me, NSDictionary *attributes, NSString *path, NSError **error) {
+            if (attributes[NSFileProtectionKey]) {
+                [asked addObject:@[path.lastPathComponent, attributes[NSFileProtectionKey],
+                                   @([NSData dataWithContentsOfFile:path].length)]];
+            }
+            return fails ? NO : original(me, selector, attributes, path, error);
+        }));
+    [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+    return asked;
+}
+
+/// Has every file seem to have this class until the test ends: a Mac gives new files
+/// one, and the simulator says nothing about it.
+- (void)giveEveryFileTheClass:(NSString *)class {
+    SEL selector = @selector(attributesOfItemAtPath:error:);
+    Method method = class_getInstanceMethod([NSFileManager class], selector);
+    typedef NSDictionary *(*Get)(id, SEL, NSString *, NSError **);
+    Get original = (Get)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^NSDictionary *(id me, NSString *path, NSError **error) {
+        NSMutableDictionary *attributes = [original(me, selector, path, error) mutableCopy];
+        attributes[NSFileProtectionKey] = class;
+        return attributes;
+    }));
+    [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+}
+
+- (BOOL)isLeftOutOfBackups:(NSString *)name {
+    NSNumber *excluded = nil;
+    XCTAssertTrue([[NSURL fileURLWithPath:[self path:name]] getResourceValue:&excluded
+                                                                      forKey:NSURLIsExcludedFromBackupKey error:nil]);
+    return excluded.boolValue;
+}
+
+// Before anything is in them. A rename keeps both settings.
+- (void)testNewWalletFilesAreProtectedBeforeTheyAreWritten {
+    (void)[self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    [self giveEveryFileTheClass:NSFileProtectionNone];
+    NSMutableArray *asked = [self recordProtection:NO];
+    XCTAssertTrue([self save:kNewSeed keys:YES passphrase:kNewPass in:[self store]]);
+    NSString *class = NSFileProtectionCompleteUntilFirstUserAuthentication;
+    for (NSString *name in @[@"wallet.enc.new", @"keys.enc"]) {
+        XCTAssertTrue([asked containsObject:(@[name, class, @0])], @"%@: %@", name, asked);
+    }
+    for (NSString *name in @[@"wallet.enc", @"keys.enc"]) XCTAssertTrue([self isLeftOutOfBackups:name], @"%@", name);
+    [self assertStore:[self store] opensWith:kNewPass keys:YES what:@"protected"];
+}
+
+// Such as those of a build that did not ask for it.
+- (void)testTheFilesThatAreThereAreProtectedAtLaunch {
+    NSDictionary *files = [self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    NSString *class = NSFileProtectionCompleteUntilFirstUserAuthentication;
+    for (NSString *current in @[NSFileProtectionNone, NSFileProtectionComplete]) {
+        [self setFiles:files];
+        for (NSString *name in files) XCTAssertFalse([self isLeftOutOfBackups:name], @"Precondition");
+        [self giveEveryFileTheClass:current];
+        BOOL stronger = [current isEqual:NSFileProtectionComplete];
+        NSMutableArray *asked = [self recordProtection:NO];
+        INKWalletStore *store = [self store];
+        for (NSString *name in files) {
+            NSArray *expected = @[name, class, @([files[name] length])];
+            XCTAssertEqual([asked containsObject:expected], !stronger, @"%@, %@: %@", current, name, asked);
+            XCTAssertTrue([self isLeftOutOfBackups:name], @"%@", name);
+        }
+        XCTAssertEqualObjects([self files], files);
+        [asked removeAllObjects];
+        [self assertStore:store opensWith:kOldPass keys:YES what:current];
+        XCTAssertEqualObjects(asked, @[], @"Only at launch");
+    }
+}
+
+// A link may lead to a file that is not ours, and no file at all is no reason to fail.
+- (void)testOnlyTheWalletsOwnFilesAreProtected {
+    NSDictionary *files = [self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    XCTAssertEqual(unlink([[self path:@"wallet.enc"] fileSystemRepresentation]), 0);
+    XCTAssertTrue([files[@"wallet.enc"] writeToFile:[self path:@"other"] atomically:NO]);
+    [self giveEveryFileTheClass:NSFileProtectionNone];
+    XCTAssertEqual(symlink([[self path:@"other"] fileSystemRepresentation],
+                           [[self path:@"wallet.enc"] fileSystemRepresentation]), 0);
+    XCTAssertTrue([files[@"keys.enc"] writeToFile:[self path:@".ink_s0"] atomically:NO]);
+    NSMutableArray *asked = [self recordProtection:NO];
+    (void)[self store];
+    for (NSArray *each in asked) XCTAssertEqualObjects(each[0], @"keys.enc");
+    XCTAssertFalse([self isLeftOutOfBackups:@"other"]);
+    XCTAssertFalse([self isLeftOutOfBackups:@".ink_s0"]);
+}
+
+// The class is a second barrier. Without it, or before the first unlock of the phone,
+// the wallet must stay as it is.
+- (void)testAWalletIsSavedAndOpensWhenItsFilesCannotBeProtected {
+    NSDictionary *files = [self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    [self giveEveryFileTheClass:NSFileProtectionNone];
+    NSMutableArray *asked = [self recordProtection:YES];
+    SEL selector = @selector(setResourceValue:forKey:error:);
+    Method method = class_getInstanceMethod([NSURL class], selector);
+    IMP original = method_setImplementation(method, imp_implementationWithBlock(
+        ^BOOL(id __unused url, id __unused value, id __unused key, NSError **__unused error) { return NO; }));
+    [self addTeardownBlock:^{ method_setImplementation(method, original); }];
+
+    INKWalletStore *store = [self store];
+    [self assertStore:store opensWith:kOldPass keys:YES what:@"at launch"];
+    XCTAssertTrue([self save:kNewSeed keys:YES passphrase:kNewPass in:store]);
+    [self assertStore:[self store] opensWith:kNewPass keys:YES what:@"after a save"];
+    XCTAssertGreaterThan(asked.count, (NSUInteger)0, @"Precondition");
+
+    [self setFiles:files];
+    for (NSString *name in files) XCTAssertEqual(chmod([[self path:name] fileSystemRepresentation], 0), 0);
+    store = [self store];
+    XCTAssertTrue([store walletExists]);
+    XCTAssertNil([store loadMnemonicWithPassphrase:kOldPass]);
+    for (NSString *name in files) XCTAssertEqual(chmod([[self path:name] fileSystemRepresentation], 0600), 0);
+    XCTAssertEqualObjects([self files], files);
+    [self assertStore:store opensWith:kOldPass keys:YES what:@"readable again"];
+}
+
 #pragma mark - Loading while saving
 
 // A load repairs an interrupted save, so it must not take the files of a save
@@ -671,6 +798,221 @@ static void (^sAfterStep)(void);
             XCTAssertEqualObjects(after[name], before[name], @"%@: %@", state[0], name);
         }
         XCTAssertTrue([self deviceKeyExists], @"%@", state[0]);
+    }
+}
+
+#pragma mark - A wipe that fails
+
+- (void)makeDeletable:(NSString *)name {
+    XCTAssertEqual(chflags([[self path:name] fileSystemRepresentation], 0), 0);
+}
+
+- (void)makeUndeletable:(NSString *)name {
+    XCTAssertEqual(chflags([[self path:name] fileSystemRepresentation], UF_IMMUTABLE), 0);
+    NSString *path = [self path:name];
+    [self addTeardownBlock:^{ chflags([path fileSystemRepresentation], 0); }];
+}
+
+// While a file of the wallet is there, so must be the count: otherwise ten more
+// passphrases could be tried on it.
+- (void)testAWipeThatLeavesAFileSaysSoAndKeepsTheCount {
+    NSDictionary *wallet = [self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    for (NSString *name in @[@"wallet.enc", @"keys.enc", @"wallet.enc.new", @"keys.enc.old"]) {
+        [self setFilesWithAWipeDue:wallet];
+        INKWalletStore *store = [self store];
+        if (!wallet[name]) XCTAssertTrue([wallet[@"wallet.enc"] writeToFile:[self path:name] atomically:NO]);
+        NSData *counter = [NSData dataWithContentsOfFile:[store guardPath]];
+        [self makeUndeletable:name];
+
+        for (int i = 0; i < 2; i++) {
+            XCTAssertFalse([store wipe], @"%@", name);
+            XCTAssertNotNil([self files][name], @"Precondition");
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:[store guardPath]], counter, @"%@", name);
+            XCTAssertTrue([self deviceKeyExists], @"%@", name);
+            XCTAssertTrue([[self guardOf:store] shouldWipe], @"%@", name);
+        }
+        [self makeDeletable:name];
+        XCTAssertTrue([store wipe], @"%@", name);
+        XCTAssertEqualObjects([self files].allKeys, @[], @"%@", name);
+        XCTAssertFalse([self deviceKeyExists], @"%@", name);
+    }
+}
+
+// keys.enc is all that shows that the passphrase of a damaged wallet is right. Without it
+// the owner would be told that it is wrong, and be offered no way on after a restart.
+- (void)testAWipeThatLeavesTheWalletLeavesItsKeys {
+    NSDictionary *intact = [self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    NSMutableDictionary *damaged = [intact mutableCopy];
+    NSMutableData *file = [intact[@"wallet.enc"] mutableCopy];
+    ((uint8_t *)file.mutableBytes)[file.length - 1] ^= 1;
+    damaged[@"wallet.enc"] = file;
+    const char *directory = [self.directory fileSystemRepresentation];
+    for (NSDictionary *files in @[intact, damaged]) {
+        for (NSNumber *overwritten in @[@NO, @YES]) {
+            NSString *what = [NSString stringWithFormat:@"%@, overwritten: %@", files == intact ? @"intact" : @"damaged", overwritten];
+            [self setFiles:files];
+            [[self guardOf:[self store]] recordFailedAttempt];
+            // In a folder that cannot be changed, a file can still be overwritten.
+            if (overwritten.boolValue) XCTAssertEqual(chmod(directory, 0500), 0); else [self makeUndeletable:@"wallet.enc"];
+            XCTAssertFalse([[self store] wipe], @"%@", what);
+            if (overwritten.boolValue) XCTAssertEqual(chmod(directory, 0700), 0); else [self makeDeletable:@"wallet.enc"];
+            XCTAssertEqualObjects([self files][@"keys.enc"], files[@"keys.enc"], @"%@", what);
+
+            // After a restart
+            INKWalletStore *store = [self store];
+            INKBruteForceGuard *guard = [self guardOf:store];
+            NSDictionary *keys = nil;
+            BOOL opens = files == intact && !overwritten.boolValue;
+            XCTAssertEqual([store checkPassphrase:kOldPass countedBy:guard mnemonic:NULL keys:&keys keysUnreadable:NULL],
+                           opens ? INKPassphraseCorrect : INKPassphraseCorrectButWalletDamaged, @"%@", what);
+            XCTAssertEqualObjects(keys[INKRestoreHeightKey], opens ? @111 : nil, @"%@", what);
+            XCTAssertEqual([guard failedAttemptCount], (NSInteger)(opens ? 0 : 1), @"%@", what);
+            XCTAssertTrue([store wipe], @"%@", what);
+            XCTAssertEqualObjects([self files].allKeys, @[], @"%@", what);
+        }
+    }
+}
+
+- (void)testAWipeWithNothingToEraseSucceeds {
+    XCTAssertTrue([[self store] wipe]);
+}
+
+// The rest of the wipe can be made up for only once the file can be deleted. By
+// then somebody may be making the next wallet.
+- (void)testANewWalletBeginsWithoutTheCountOfTheOldOne {
+    NSDictionary *wallet = [self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    [self setFilesWithAWipeDue:wallet];
+    XCTAssertEqual(unlink([[self path:@"wallet.enc"] fileSystemRepresentation]), 0);
+    [self makeUndeletable:@"keys.enc"];
+    INKWalletStore *store = [self store];
+    XCTAssertFalse([store walletExists]);
+    XCTAssertTrue([[self guardOf:store] shouldWipe], @"The key record is still there");
+    XCTAssertFalse([self saveNew:store backedUp:YES], @"Nor could it be replaced");
+    XCTAssertFalse([store walletExists]);
+
+    [self makeDeletable:@"keys.enc"];
+    XCTAssertTrue([self saveNew:store backedUp:YES]);
+    INKBruteForceGuard *guard = [self guardOf:store];
+    XCTAssertFalse([guard shouldWipe], @"The new wallet would be erased");
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)0);
+    XCTAssertTrue([guard isDelayElapsed]);
+    [self assertStore:[self store] opensWith:kNewPass keys:YES what:@"the new one"];
+}
+
+#pragma mark - A new wallet and one that is there
+
+- (BOOL)saveNew:(INKWalletStore *)store backedUp:(BOOL)backedUp {
+    return [store saveNewMnemonic:kNewSeed address:@"4new" viewKey:@"new view key" spendKey:@"new spend key"
+                    restoreHeight:222 backedUp:backedUp withPassphrase:kNewPass];
+}
+
+- (void)testAWalletThatCannotBeLookedAtExists {
+    (void)[self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    INKWalletStore *store = [self store];
+    XCTAssertEqual(chmod([self.directory fileSystemRepresentation], 0), 0);
+    XCTAssertTrue([store walletExists]);
+    XCTAssertEqual(chmod([self.directory fileSystemRepresentation], 0700), 0);
+    XCTAssertTrue([store walletExists]);
+    XCTAssertTrue([store wipe]);
+    XCTAssertFalse([store walletExists]);
+}
+
+- (void)testANewWalletIsNeverSavedOverOneThatIsThere {
+    NSDictionary *files = [self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    INKWalletStore *store = [self store];
+    XCTAssertFalse([self saveNew:store backedUp:YES]);
+    XCTAssertEqualObjects([self files], files);
+
+    XCTAssertEqual(chmod([self.directory fileSystemRepresentation], 0), 0);
+    XCTAssertFalse([self saveNew:store backedUp:YES]);
+    XCTAssertEqual(chmod([self.directory fileSystemRepresentation], 0700), 0);
+    XCTAssertEqualObjects([self files], files);
+
+    // One that has been damaged may still be repaired from a copy of the phone.
+    XCTAssertTrue([[NSData data] writeToFile:[self path:@"wallet.enc"] atomically:NO]);
+    XCTAssertFalse([self saveNew:store backedUp:YES]);
+    XCTAssertEqualObjects([self files][@"keys.enc"], files[@"keys.enc"]);
+
+    XCTAssertTrue([store wipe]);
+    XCTAssertTrue([self saveNew:store backedUp:YES]);
+    [self assertStore:[self store] opensWith:kNewPass keys:YES what:@"after a wipe"];
+}
+
+#pragma mark - What is decrypted can be erased
+
+/// Everything that these two methods of the store return until the test ends.
+- (NSMutableArray *)recordWhatIsDecrypted {
+    NSMutableArray *found = [NSMutableArray array];
+    for (NSString *name in @[@"mnemonicFrom:", @"keysFrom:"]) {
+        SEL selector = NSSelectorFromString(name);
+        Method method = class_getInstanceMethod([INKWalletStore class], selector);
+        typedef id (*From)(id, SEL, id);
+        From original = (From)method_getImplementation(method);
+        method_setImplementation(method, imp_implementationWithBlock(^id(id me, id plaintext) {
+            id result = original(me, selector, plaintext);
+            if (result) [found addObject:result];
+            return result;
+        }));
+        [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+    }
+    return found;
+}
+
+- (void)testTheSeedAndTheKeysCanBeErased {
+    (void)[self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    NSMutableArray *found = [self recordWhatIsDecrypted];
+    INKWalletStore *store = [self store];
+    INKBruteForceGuard *guard = [self guardOf:store];
+    NSMutableString *mnemonic = nil;
+    NSDictionary *keys = nil;
+    XCTAssertEqual([store checkPassphrase:kOldPass countedBy:guard mnemonic:&mnemonic keys:&keys keysUnreadable:NULL],
+                   INKPassphraseCorrect);
+    XCTAssertEqualObjects(mnemonic, kOldSeed);
+    XCTAssertEqualObjects(keys[@"viewKey"], @"old view key");
+    XCTAssertTrue([found containsObject:mnemonic] && [found containsObject:keys], @"The same objects, not copies");
+    NSString *viewKey = keys[@"viewKey"], *spendKey = keys[@"spendKey"];
+    INKZeroString(mnemonic);
+    [INKWalletStore eraseKeys:keys];
+    XCTAssertEqualObjects(mnemonic, @"");
+    XCTAssertEqualObjects(viewKey, @"");
+    XCTAssertEqualObjects(spendKey, @"");
+    XCTAssertEqualObjects(keys[@"address"], @"4old", @"No secret, and others go on using it");
+    XCTAssertEqualObjects(keys[INKRestoreHeightKey], @111);
+}
+
+// A caller cannot erase what it has not been given.
+- (void)testWhatACheckDoesNotHandOutIsErased {
+    NSDictionary *files = [self filesWithSeed:kOldSeed keys:YES passphrase:kOldPass];
+    NSMutableArray *found = [self recordWhatIsDecrypted];
+    INKWalletStore *store = [self store];
+    INKBruteForceGuard *guard = [self guardOf:store];
+    XCTAssertEqual([store checkPassphrase:kOldPass countedBy:guard mnemonic:NULL keys:NULL keysUnreadable:NULL],
+                   INKPassphraseCorrect);
+    // The key record of another save opens, but is not used.
+    NSMutableDictionary *mixed = [files mutableCopy];
+    mixed[@"wallet.enc"] = [self filesWithSeed:kOldSeed keys:NO passphrase:kOldPass][@"wallet.enc"];
+    [self setFiles:mixed];
+    NSDictionary *keys = nil;
+    for (int i = 0; i < 9; i++) [guard recordFailedAttempt]; // the tenth tries both files
+    [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:1000]];
+    XCTAssertEqual([store checkPassphrase:kOldPass countedBy:guard mnemonic:NULL keys:&keys keysUnreadable:NULL],
+                   INKPassphraseCorrect);
+    XCTAssertNil(keys);
+    // The wallet file is damaged.
+    mixed[@"wallet.enc"] = [NSData data];
+    [self setFiles:mixed];
+    XCTAssertEqual([store checkPassphrase:kOldPass countedBy:guard mnemonic:NULL keys:&keys keysUnreadable:NULL],
+                   INKPassphraseCorrectButWalletDamaged);
+    XCTAssertNil(keys);
+
+    XCTAssertEqual(found.count, (NSUInteger)5);
+    for (id each in found) {
+        if ([each isKindOfClass:[NSString class]]) {
+            XCTAssertEqualObjects(each, @"");
+        } else {
+            XCTAssertEqualObjects(each[@"viewKey"], @"");
+            XCTAssertEqualObjects(each[@"spendKey"], @"");
+        }
     }
 }
 

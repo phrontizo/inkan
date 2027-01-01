@@ -149,7 +149,7 @@ static void INKCloseStandIn(id self, SEL _cmd, void *wallet, void *manager) {
     XCTAssertEqualObjects([self events], @[@"load"], @"It is kept for signing");
 
     NSString *signedTx = [wallet signLoadedUnsignedTransactionShownAs:details];
-    XCTAssertTrue([signedTx rangeOfString:@"ur:xmr-txsigned/"].location != NSNotFound,
+    XCTAssertTrue([signedTx rangeOfString:@"ur:xmr-txsigned/"].length > 0,
         @"%@", wallet.lastSignError);
     XCTAssertEqualObjects([self events], @[@"dispose"]);
 
@@ -157,7 +157,7 @@ static void INKCloseStandIn(id self, SEL _cmd, void *wallet, void *manager) {
 
     details = [wallet parseUnsignedTransactionUR:kINKSignableTxUR];
     signedTx = [wallet signLoadedUnsignedTransactionShownAs:details];
-    XCTAssertTrue([signedTx rangeOfString:@"ur:xmr-txsigned/"].location != NSNotFound,
+    XCTAssertTrue([signedTx rangeOfString:@"ur:xmr-txsigned/"].length > 0,
         @"%@", wallet.lastSignError);
     XCTAssertEqualObjects([self events], (@[@"load", @"dispose"]));
     [wallet close];

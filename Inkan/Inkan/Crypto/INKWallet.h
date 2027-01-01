@@ -1,5 +1,13 @@
 #import <Foundation/Foundation.h>
 
+/// What a payment has in common with those signed before it. Fee and payment ID may
+/// differ in each case.
+typedef NS_ENUM(NSInteger, INKEarlierPayment) {
+    INKEarlierPaymentNone,
+    INKEarlierPaymentToSameAddress, // with another amount
+    INKEarlierPaymentOfSameAmount,  // and to the same address
+};
+
 @interface INKWallet : NSObject
 
 // Creation
@@ -18,13 +26,16 @@
                      viewKey:(NSString *)viewKey
                     spendKey:(NSString *)spendKey;
 
-// Keys (hex-encoded strings) — read from the wallet handle on each call, not cached
+// Keys (hex-encoded strings) — read from the wallet handle on each call, not cached.
+// The secret ones and the seed are mutable, so that the caller can overwrite them
+// with INKZeroString when it is done. Hand them on without copying them.
 @property (nonatomic, readonly) NSString *primaryAddress;
-@property (nonatomic, readonly) NSString *secretSpendKey;
-@property (nonatomic, readonly) NSString *secretViewKey;
+@property (nonatomic, readonly) NSMutableString *secretSpendKey;
+@property (nonatomic, readonly) NSMutableString *secretViewKey;
 @property (nonatomic, readonly) NSString *publicSpendKey;
 @property (nonatomic, readonly) NSString *publicViewKey;
-@property (nonatomic, readonly) NSString *mnemonic;
+/// All words in full, whatever the wallet was opened from.
+@property (nonatomic, readonly) NSMutableString *mnemonic;
 
 // Transaction signing (UR-encoded strings). Only a set of exactly one
 // transaction to exactly one destination is shown or signed; anything else
@@ -41,6 +52,10 @@
 // loaded transaction still has exactly these details. Whatever the result, the
 // transaction is dropped and must be loaded again to be signed.
 - (NSString *)signLoadedUnsignedTransactionShownAs:(NSDictionary *)shown;
+// Whether a payment like this one has been signed since the wallet was opened. This is
+// remembered in memory only, and forgotten when the wallet is closed. It may wait for
+// a call under way.
+- (INKEarlierPayment)earlierPaymentLike:(NSDictionary *)details;
 // Drops the parsed transaction these details describe, when it will not be
 // signed. `details` is the very object -parseUnsignedTransactionUR: returned;
 // if that transaction has been signed or replaced since, nothing happens.
@@ -60,6 +75,9 @@
 // Error info from last failed operation
 - (NSString *)lastError;
 
+/// NO when scanning the same outputs or transaction again would end with the same `error`.
++ (BOOL)scanningAgainMayHelpAfter:(NSString *)error;
+
 // Error from last failed sign/parse operation (transaction-level error)
 // Atomic: it is read without the lock that is held while it is set.
 @property (atomic, readonly, copy) NSString *lastSignError;
@@ -72,7 +90,7 @@
 // on a background thread, with a 4MB stack. A call made from inside another on
 // the same thread does not wait.
 //
-// The main thread may call +loadWordListsInBackground,
+// The main thread may call +isWorking, +loadWordListsInBackground,
 // -completeSubaddressTableInBackground, -requestClose, -requestCloseThen: and
 // -discardUnsignedTransaction:, and may release an INKWallet. All of these return
 // at once.
@@ -94,6 +112,9 @@
 // If that fails, the method fails, and lastError or lastSignError says so. It also
 // fails, without such an error, when the wallet is asked to close meanwhile.
 - (void)completeSubaddressTableInBackground;
+
+// Whether a call into monero_c is under way, on any wallet. Never waits.
++ (BOOL)isWorking;
 
 // Closes the wallet now if no call is under way on any wallet. Otherwise the
 // thread making that call closes it as soon as the call ends. Closing erases the

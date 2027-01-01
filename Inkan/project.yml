@@ -17,6 +17,9 @@ settings:
       - $(PROJECT_DIR)/Inkan/QR
       - $(PROJECT_DIR)/Inkan/Utilities
       - $(PROJECT_DIR)/Inkan/ViewControllers
+    # The headers of bc-ur, as somebody else's
+    SYSTEM_HEADER_SEARCH_PATHS:
+      - $(PROJECT_DIR)/Libraries/monero_c/monero/external/bc-ur/src
     # Compiler warning flags — security-sensitive codebase, catch issues early
     GCC_TREAT_WARNINGS_AS_ERRORS: "YES"
     GCC_WARN_UNINITIALIZED_AUTOS: YES_AGGRESSIVE
@@ -60,7 +63,15 @@ targets:
         excludes:
           - "**/*.h"
           - "**/atomic_shim.c"
-          - "**/INKURBridge.mm"
+      # What INKURBridge.mm uses to put QR codes together. The simulator library
+      # has the same code but does not export it. The flags are those of the
+      # library builds, and the warnings of somebody else's code are off.
+      - path: Libraries/monero_c/monero/external/bc-ur/src
+        optional: true # The check below says what to do if it is not there.
+        includes:
+          - "*.c"
+          - "*.cpp"
+        compilerFlags: ["-w", "-O2", "-DNDEBUG"]
     settings:
       base:
         INFOPLIST_FILE: Inkan/Resources/Info.plist
@@ -88,7 +99,11 @@ targets:
               echo "error: Libraries/build/sim/libwallet2_api_c.dylib is missing: run Inkan/Scripts/build-monero-c-sim.sh first"
               exit 1
           fi
-        name: "Check for the simulator library"
+          if [ ! -f "${PROJECT_DIR}/Libraries/monero_c/monero/external/bc-ur/src/ur-decoder.hpp" ]; then
+              echo "error: bc-ur is not in Libraries/monero_c: run Inkan/Scripts/build-monero-c-sim.sh first, then xcodegen generate"
+              exit 1
+          fi
+        name: "Check for the simulator library and bc-ur"
         basedOnDependencyAnalysis: false
     postBuildScripts:
       - script: |

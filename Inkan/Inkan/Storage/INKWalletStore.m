@@ -18,6 +18,10 @@ NSString * const INKCakeConnectedKey = @"cakeConnected";
 NSString * const INKBackupUnconfirmedKey = @"INKBackupUnconfirmed";
 NSString * const INKRestoreHeightKey = @"restoreHeight";
 
+NSString * const INKWipeFailedMessage =
+    @"The wallet could not be erased. Its files, or some of them, are still on this phone. "
+    @"Restart the phone, then try again.";
+
 static NSString *const kWalletFilename = @"wallet.enc";
 static NSString *const kKeyCacheFilename = @"keys.enc";
 // How a save replaces both files, so that they never belong to different
@@ -35,6 +39,9 @@ static NSString *const kNewWalletFilename = @"wallet.enc.new";
 static NSString *const kOldKeyCacheFilename = @"keys.enc.old";
 static NSString *const kGuardFilename = @".ink_s0";
 static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
+// In the key record
+static NSString *const kViewKey = @"viewKey";
+static NSString *const kSpendKey = @"spendKey";
 
 @interface INKWalletStore ()
 @property (nonatomic, copy) NSString *directory;
@@ -47,17 +54,22 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
 // record of the present format has keys of its own (see INKRecordKind).
 //
 // derivedPassphrase = hex(HMAC-SHA256(passphrase_bytes, "inkan-keys-cache"))
-+ (NSString *)cachePassphraseFrom:(NSString *)passphrase {
-    NSData *key = [passphrase dataUsingEncoding:NSUTF8StringEncoding];
+// It opens the key record as the passphrase itself does: the caller erases it.
++ (NSMutableString *)cachePassphraseFrom:(NSString *)passphrase {
+    NSMutableData *key = INKSecretBytes(passphrase, NO);
     NSData *domain = [kKeyCacheDomain dataUsingEncoding:NSUTF8StringEncoding];
     uint8_t hmac[CC_SHA256_DIGEST_LENGTH];
     CCHmac(kCCHmacAlgSHA256, key.bytes, key.length,
            domain.bytes, domain.length, hmac);
-    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    [INKSecureStorage zeroData:key];
+    char hex[CC_SHA256_DIGEST_LENGTH * 2 + 1];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
-        [hex appendFormat:@"%02x", hmac[i]];
+        snprintf(hex + i * 2, 3, "%02x", hmac[i]);
     }
-    return [hex copy];
+    NSMutableString *derived = INKSecretString(hex, sizeof(hex) - 1);
+    INKZeroBytes(hmac, sizeof(hmac));
+    INKZeroBytes(hex, sizeof(hex));
+    return derived;
 }
 
 - (instancetype)initWithDirectory:(NSString *)directory {
@@ -71,6 +83,7 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
         [self migrateGuardFilename];
         @synchronized(self) {
             if ([self finishInterruptedSave]) [self finishInterruptedWipe];
+            [self protectWalletFiles];
         }
     }
     return self;
@@ -83,9 +96,23 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
 - (BOOL)writeNewFile:(NSData *)data at:(NSString *)path {
     int fd = open([path fileSystemRepresentation], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return NO;
+    INKProtectFile(path); // before there is anything in it
     BOOL written = INKWriteAndFlush(fd, data);
     if (close(fd) != 0) written = NO;
     return written && [[NSData dataWithContentsOfFile:path] isEqualToData:data];
+}
+
+/// For files that an earlier version made, or a save when iOS did not allow it.
+///
+/// The counter is not among them. Its key in the Keychain is not available either
+/// before the passcode has been entered once, so nobody could read more without a
+/// class of its own. And whoever can start other software on the phone can delete
+/// it, which no class prevents.
+/// Nor is the directory: on a jailbroken phone other programs use it too.
+- (void)protectWalletFiles {
+    for (NSString *path in @[[self walletPath], [self keyCachePath], [self newWalletPath], [self oldKeyCachePath]]) {
+        INKProtectFile(path);
+    }
 }
 
 /// Renames in one step, replacing what is at `to`.
@@ -177,7 +204,7 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
         NSData *salt = [INKSecureStorage randomSalt];
         NSMutableData *masterKey = salt ? [INKSecureStorage deriveKeyFromPassphrase:passphrase salt:salt] : nil;
         if (!masterKey) return NO;
-        NSMutableData *plaintext = [[mnemonic dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+        NSMutableData *plaintext = INKSecretBytes(mnemonic, NO);
         NSData *walletRecord = [INKSecureStorage encryptData:plaintext as:INKRecordWallet
                                                    masterKey:masterKey salt:salt];
         [INKSecureStorage zeroData:plaintext];
@@ -187,8 +214,8 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
         BOOL withKeys = (address && viewKey && spendKey);
         NSData *keyRecord = nil;
         if (withKeys) {
-            keyRecord = [self keyRecordWithKeys:@{@"address": address, @"viewKey": viewKey,
-                                                  @"spendKey": spendKey, INKRestoreHeightKey: @(restoreHeight)}
+            keyRecord = [self keyRecordWithKeys:@{@"address": address, kViewKey: viewKey,
+                                                  kSpendKey: spendKey, INKRestoreHeightKey: @(restoreHeight)}
                                       masterKey:masterKey salt:salt];
         }
         [INKSecureStorage zeroData:masterKey];
@@ -224,16 +251,40 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
 
 /// The encrypted key record.
 - (NSData *)keyRecordWithKeys:(NSDictionary *)keys masterKey:(NSData *)masterKey salt:(NSData *)salt {
-    NSError *jsonError = nil;
-    NSMutableData *plaintext = [[NSJSONSerialization dataWithJSONObject:keys options:0
-                                                                 error:&jsonError] mutableCopy];
+    NSMutableData *plaintext = INKJSONWithSecrets(keys, @[kViewKey, kSpendKey], 0);
     if (!plaintext) {
-        NSLog(@"INKWalletStore: JSON serialization of cached keys failed: %@", jsonError);
+        NSLog(@"INKWalletStore: JSON serialization of cached keys failed");
         return nil;
     }
     NSData *record = [INKSecureStorage encryptData:plaintext as:INKRecordKeys masterKey:masterKey salt:salt];
     [INKSecureStorage zeroData:plaintext];
     return record;
+}
+
+- (BOOL)saveNewMnemonic:(NSString *)mnemonic
+                address:(NSString *)address
+                viewKey:(NSString *)viewKey
+               spendKey:(NSString *)spendKey
+          restoreHeight:(uint64_t)restoreHeight
+               backedUp:(BOOL)backedUp
+         withPassphrase:(NSString *)passphrase {
+    @synchronized(self) {
+        if ([self walletExists]) return NO;
+        // What a wipe has left, if it could not be finished until now. The count
+        // for the old wallet must not erase this one.
+        if (![self removeEverythingButTheWallet]) return NO;
+        // Before the save: if the app ends right after it, the next unlock must
+        // still ask whether the words are written down.
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        if (!backedUp) {
+            [defaults setBool:YES forKey:INKBackupUnconfirmedKey];
+            [defaults synchronize];
+        }
+        BOOL saved = [self saveMnemonic:mnemonic address:address viewKey:viewKey spendKey:spendKey
+                          restoreHeight:restoreHeight withPassphrase:passphrase];
+        if (!saved) [self forgetFlags];
+        return saved;
+    }
 }
 
 - (BOOL)saveMnemonic:(NSString *)mnemonic withPassphrase:(NSString *)passphrase {
@@ -286,8 +337,9 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
         return [INKSecureStorage decryptData:record withPassphrase:passphrase fixedWork:fixedWork];
     }
     // Issue 296: a derived passphrase, and in the first versions the passphrase itself.
-    NSMutableData *plaintext = [INKSecureStorage decryptData:record
-        withPassphrase:[INKWalletStore cachePassphraseFrom:passphrase] fixedWork:fixedWork];
+    NSMutableString *derived = [INKWalletStore cachePassphraseFrom:passphrase];
+    NSMutableData *plaintext = [INKSecureStorage decryptData:record withPassphrase:derived fixedWork:fixedWork];
+    INKZeroString(derived);
     if (plaintext && !fixedWork) return plaintext;
     // With fixedWork in any case: a wrong passphrase would have been tried this way too.
     NSMutableData *raw = [INKSecureStorage decryptData:record withPassphrase:passphrase fixedWork:fixedWork];
@@ -296,30 +348,34 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
     return plaintext;
 }
 
-/// The seed words in a decrypted wallet record, which is zeroed.
-- (NSString *)mnemonicFrom:(NSMutableData *)plaintext {
+/// The seed words in a decrypted wallet record, which is zeroed. Whoever gets them
+/// erases them with INKZeroString.
+- (NSMutableString *)mnemonicFrom:(NSMutableData *)plaintext {
     if (!plaintext) return nil;
-    NSString *mnemonic = [[NSString alloc] initWithData:plaintext encoding:NSUTF8StringEncoding];
+    NSMutableString *mnemonic = INKSecretString(plaintext.bytes, plaintext.length);
     [INKSecureStorage zeroData:plaintext];
     return mnemonic;
 }
 
-/// The keys in a decrypted key record, which is zeroed.
+/// The keys in a decrypted key record, which is zeroed. Whoever gets them erases
+/// them with eraseKeys:.
 - (NSDictionary *)keysFrom:(NSMutableData *)plaintext {
     if (!plaintext) return nil;
-    NSError *jsonError = nil;
-    id parsed = [NSJSONSerialization JSONObjectWithData:plaintext options:0 error:&jsonError];
-    [INKSecureStorage zeroData:plaintext];
-    if (jsonError || ![parsed isKindOfClass:[NSDictionary class]]) return nil;
+    NSMutableDictionary *record = INKObjectFromJSONWithSecrets(plaintext, @[kViewKey, kSpendKey]);
 
     // Records saved before the height was stored have none. 0 makes a paired
     // wallet scan the whole chain: slow, but no funds are missed.
-    NSMutableDictionary *record = [parsed mutableCopy];
     id height = record[INKRestoreHeightKey];
     if (![height isKindOfClass:[NSNumber class]] || [height compare:@0] == NSOrderedAscending) {
         record[INKRestoreHeightKey] = @0;
     }
     return record;
+}
+
++ (void)eraseKeys:(NSDictionary *)keys {
+    for (NSString *name in @[kViewKey, kSpendKey]) {
+        if ([keys[name] isKindOfClass:[NSString class]]) INKZeroString(keys[name]);
+    }
 }
 
 - (BOOL)needsSavingAgain {
@@ -338,7 +394,7 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
 
 - (INKPassphraseVerdict)checkPassphrase:(NSString *)passphrase
                               countedBy:(INKBruteForceGuard *)guard
-                               mnemonic:(NSString **)mnemonic
+                               mnemonic:(NSMutableString **)mnemonic
                                    keys:(NSDictionary **)keys
                          keysUnreadable:(BOOL *)keysUnreadable {
     return [self checkPassphrase:passphrase countedBy:guard mnemonic:mnemonic keys:keys
@@ -347,7 +403,7 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
 
 - (INKPassphraseVerdict)checkPassphrase:(NSString *)passphrase
                               countedBy:(INKBruteForceGuard *)guard
-                               mnemonic:(NSString **)mnemonic
+                               mnemonic:(NSMutableString **)mnemonic
                                    keys:(NSDictionary **)keys
                          keysUnreadable:(BOOL *)keysUnreadable
                              walletFile:(NSData **)walletFile {
@@ -383,7 +439,7 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
         BOOL fixedWork = [guard attemptIsLast];
         NSData *walletSalt = [INKSecureStorage saltOfRecord:walletRecord];
         NSData *keySalt = [INKSecureStorage saltOfRecord:keyRecord];
-        NSString *seed = nil;
+        NSMutableString *seed = nil;
         NSDictionary *loadedKeys = nil;
         BOOL opened = NO;
         if (walletSalt && [walletSalt isEqualToData:keySalt]) {
@@ -405,8 +461,14 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
             if (!opened || fixedWork || (keys && !strangers)) {
                 loadedKeys = [self keysFrom:[self open:keyRecord as:INKRecordKeys passphrase:passphrase fixedWork:fixedWork]];
             }
-            if (opened && strangers) loadedKeys = nil;
+            if (opened && strangers) {
+                [INKWalletStore eraseKeys:loadedKeys];
+                loadedKeys = nil;
+            }
         }
+        // What the caller is not given, it cannot erase.
+        if (!opened || !mnemonic) INKZeroString(seed);
+        if (!opened || !keys) [INKWalletStore eraseKeys:loadedKeys];
         if (opened) {
             [guard attemptWasCorrect];
             if (mnemonic) *mnemonic = seed;
@@ -434,10 +496,11 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
             // With files in the older format, a change of passphrase that was
             // not finished leaves the old passphrase in just this position.
             return @"The wallet file failed its integrity check. If you have changed your passphrase, "
-                   @"try the new one. Otherwise wipe and re-import.";
+                   @"try the new one. Otherwise wipe and import the 25 words again.";
         case INKPassphraseNotRecorded:
-            return @"Could not record this attempt, so the passphrase was not checked. "
-                   @"Your wallet data has not been changed. Restart Inkan or free up space.";
+            // No more fits here either.
+            return @"Not checked, as the attempt could not be recorded. Nothing has been erased. "
+                   @"Free up space or restart the phone. If neither helps, the 25 words restore the wallet.";
         case INKPassphraseKeychainFails:
             // Four lines on the unlock screen of the iPhone 4, and no more fit.
             return @"The phone's Keychain does not work. Nothing has been erased. Restart the phone. "
@@ -460,21 +523,33 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
 }
 
 - (BOOL)walletExists {
-    return [[NSFileManager defaultManager] fileExistsAtPath:[self walletPath]];
+    return INKFileIsPresent([self walletPath]);
 }
 
 - (void)secureDeleteFile:(NSString *)path {
     [self removeFile:path];
 }
 
-- (void)wipe {
+- (BOOL)wipe {
     // Issue 406: @synchronized prevents wipe from running while
     // saveMnemonic:... is writing files on a background thread.
     @synchronized(self) {
         // First, so that without it whatever else is left can only be the rest
         // of a wipe that was stopped. See -finishInterruptedWipe.
-        [self secureDeleteFile:[self walletPath]];
-        [self removeEverythingButTheWallet];
+        // If it cannot be removed, the key record stays with it: it holds nothing that
+        // the wallet file does not, and only it shows that the passphrase of a damaged
+        // wallet is right, which is needed to try again after a restart.
+        return [self removeFile:[self walletPath]] && [self removeEverythingButTheWallet];
+    }
+}
+
+- (BOOL)wipeIsUnfinished {
+    @synchronized(self) {
+        if (![self walletIsCertainlyGone]) return NO;
+        for (NSString *path in [self filesBesideTheWallet]) {
+            if (INKFileIsPresent(path)) return YES;
+        }
+        return NO;
     }
 }
 
@@ -485,17 +560,44 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
 /// or looked at may be a good wallet, which this would leave without its keys.
 /// Call it with the lock held, once an interrupted save has been repaired.
 - (void)finishInterruptedWipe {
-    // Without the directory every file in it seems to be absent.
-    struct stat info;
-    if (stat([self.directory fileSystemRepresentation], &info) != 0 || !S_ISDIR(info.st_mode)) return;
-    if (INKFileIsPresent([self walletPath])) return;
-    [self removeEverythingButTheWallet];
+    if ([self walletIsCertainlyGone]) [self removeEverythingButTheWallet];
 }
 
-- (void)removeEverythingButTheWallet {
-    [self secureDeleteFile:[self newWalletPath]];
-    [self secureDeleteFile:[self keyCachePath]];
-    [self secureDeleteFile:[self oldKeyCachePath]];
+- (BOOL)walletIsCertainlyGone {
+    // Without the directory every file in it seems to be absent.
+    struct stat info;
+    if (stat([self.directory fileSystemRepresentation], &info) != 0 || !S_ISDIR(info.st_mode)) return NO;
+    return !INKFileIsPresent([self walletPath]);
+}
+
+/// The others that hold the seed or the keys.
+- (NSArray *)filesBesideTheWallet {
+    return @[[self newWalletPath], [self keyCachePath], [self oldKeyCachePath]];
+}
+
+/// YES if the files are gone.
+- (BOOL)removeKeysAndLeftovers {
+    BOOL gone = YES;
+    for (NSString *path in [self filesBesideTheWallet]) {
+        if (![self removeFile:path]) gone = NO;
+    }
+    return gone;
+}
+
+- (void)forgetFlags {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    for (NSString *flag in @[INKCakeConnectedKey, INKLastSyncedTimestampKey, INKBackupUnconfirmedKey]) {
+        [defaults removeObjectForKey:flag];
+    }
+    [defaults synchronize];
+}
+
+/// Only once wallet.enc is certainly gone. NO if a file that holds the seed or the
+/// keys is still there: then the counter and its key stay too, so that nobody gets
+/// ten more tries at it.
+- (BOOL)removeEverythingButTheWallet {
+    if (![self removeKeysAndLeftovers]) return NO;
+    [self forgetFlags];
     // The counter and its key as one: a guard that found only one of them would
     // act on that. See -[INKBruteForceGuard load].
     @synchronized([INKBruteForceGuard class]) {
@@ -510,6 +612,7 @@ static NSString *const kLegacyGuardFilename = @"brute_force_guard.json";
         // Delete the Keychain device key
         [self deleteDeviceKeyFromKeychain];
     }
+    return YES;
 }
 
 - (NSString *)guardPath {

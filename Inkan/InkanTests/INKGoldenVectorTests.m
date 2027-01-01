@@ -233,7 +233,7 @@ static NSString *INKTest_takeString(const char *cstr) {
 
     // Verify UR format — output must contain ur:xmr-output
     NSString *lower = [outputsStr lowercaseString];
-    XCTAssertTrue([lower rangeOfString:@"ur:xmr-output"].location != NSNotFound,
+    XCTAssertTrue([lower rangeOfString:@"ur:xmr-output"].length > 0,
         @"Expected ur:xmr-output in output, got: %.80s", outputsStr.UTF8String);
 
     // Save fixture
@@ -256,7 +256,7 @@ static NSString *INKTest_takeString(const char *cstr) {
 
     // Verify UR format — output must contain ur:xmr-keyimage
     NSString *kiLower = [kiStr lowercaseString];
-    XCTAssertTrue([kiLower rangeOfString:@"ur:xmr-keyimage"].location != NSNotFound,
+    XCTAssertTrue([kiLower rangeOfString:@"ur:xmr-keyimage"].length > 0,
         @"Expected ur:xmr-keyimage in output, got: %.80s", kiStr.UTF8String);
 
     // Save fixture
@@ -361,7 +361,7 @@ static NSString *INKTest_takeString(const char *cstr) {
 
 #pragma mark - Golden vector: signed transaction format verification
 
-- (void)testGoldenTransactionURFormat {
+- (void)testAnUnreadableTransactionURIsRefused {
     // This test verifies the API handles invalid input gracefully. Real unsigned
     // transactions are in INKUnsignedTxFixtures.h, and INKUnsignedTxTests signs them.
     NSString *path = [self tempPath];

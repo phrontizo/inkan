@@ -6,6 +6,8 @@
 // and so are their key images, without wallet2's table of subaddresses, so that
 // the tests can compare. No secret is involved.
 //
+// check-change-address.cpp uses the functions here too.
+//
 // Needs the build tree that build-monero-c-sim.sh leaves in the submodule; it is
 // compiled, linked and run as the head of make-unsigned-tx-fixtures.cpp says.
 // Each run gives different codes.
@@ -33,8 +35,9 @@ struct Output {
     crypto::key_image image;
 };
 
-// An invented payment to the wallet's subaddress `index`.
-static Output receive(Index index, uint64_t amount) {
+// An invented payment to the wallet's subaddress `index`, output number `position`
+// of its transaction.
+static Output receive(Index index, uint64_t amount, uint64_t position = 0) {
     static uint64_t global = 1000;
     hw::device &device = hw::get_device("default");
     const account_public_address to = device.get_subaddress(keys, index);
@@ -45,8 +48,8 @@ static Output receive(Index index, uint64_t amount) {
     crypto::public_key onetime, check;
     crypto::secret_key secret;
     crypto::generate_key_derivation(to.m_view_public_key, tx.sec, derivation);
-    crypto::derive_public_key(derivation, 0, to.m_spend_public_key, onetime);
-    crypto::derive_secret_key(derivation, 0, keys.m_spend_secret_key, secret);
+    crypto::derive_public_key(derivation, position, to.m_spend_public_key, onetime);
+    crypto::derive_secret_key(derivation, position, keys.m_spend_secret_key, secret);
     if (!index.is_zero()) {
         const crypto::secret_key more = device.get_subaddress_secret_key(keys.m_view_secret_key, index);
         sc_add((unsigned char *)&secret, (unsigned char *)&secret, (const unsigned char *)&more);
@@ -57,7 +60,7 @@ static Output receive(Index index, uint64_t amount) {
     crypto::generate_key_image(onetime, secret, output.image);
     wallet2::exported_transfer_details &e = output.exported;
     e.m_pubkey = onetime;
-    e.m_internal_output_index = 0;
+    e.m_internal_output_index = position;
     e.m_global_output_index = global += 100;
     e.m_tx_pubkey = tx_pub;
     e.m_flags.m_rct = 1;
@@ -93,15 +96,21 @@ static void print(const char *comment, const char *name, const std::string &text
     printf(";\n");
 }
 
+// `body` as the contents of an outputs code: encrypted and signed with the view key.
+static std::string outputs_body_ur(const std::string &body) {
+    std::string header((const char *)&keys.m_account_address.m_spend_public_key, 32);
+    header += std::string((const char *)&keys.m_account_address.m_view_public_key, 32);
+    return encode("xmr-output", "Monero output export\004" + hot->encrypt_with_view_secret_key(header + body));
+}
+
+// The outputs from number `offset` on, up to the last one.
 template<typename Details>
-static std::string outputs_ur(const std::vector<Details> &details) {
-    auto all = std::make_tuple(uint64_t(0), uint64_t(details.size()), details);
+static std::string outputs_ur(const std::vector<Details> &details, uint64_t offset = 0) {
+    auto all = std::make_tuple(offset, offset + uint64_t(details.size()), details);
     std::ostringstream oss;
     binary_archive<true> ar(oss);
     if (!::serialization::serialize(ar, all)) exit(3);
-    std::string header((const char *)&keys.m_account_address.m_spend_public_key, 32);
-    header += std::string((const char *)&keys.m_account_address.m_view_public_key, 32);
-    return encode("xmr-output", "Monero output export\004" + hot->encrypt_with_view_secret_key(header + oss.str()));
+    return outputs_body_ur(oss.str());
 }
 
 static std::vector<wallet2::exported_transfer_details> exported(const std::vector<Output> &outputs) {
@@ -136,8 +145,8 @@ static std::string old_outputs_ur(const std::vector<Output> &outputs) {
 }
 
 // Spends `in`, output number `number` of the wallet, and pays 0.5 XMR to somebody
-// else. The change goes to the wallet's own address `change`. The QR carries `carried`.
-static std::string tx_ur(const Output &in, size_t number, Index change, const std::vector<Output> &carried) {
+// else. The change goes to the wallet's own address `change`. It carries `carried`.
+static wallet2::unsigned_tx_set tx_set(const Output &in, size_t number, Index change, const std::vector<Output> &carried) {
     const wallet2::exported_transfer_details &e = in.exported;
     wallet2::tx_construction_data c{};
     tx_source_entry source{};
@@ -174,21 +183,34 @@ static std::string tx_ur(const Output &in, size_t number, Index change, const st
     set.txes = {c};
     set.new_transfers = std::make_tuple(uint64_t(carried.empty() ? number + 1 : 0),
         uint64_t(carried.empty() ? number + 1 : carried.size()), exported(carried));
+    return set;
+}
+
+static std::string tx_ur(const Output &in, size_t number, Index change, const std::vector<Output> &carried) {
+    wallet2::unsigned_tx_set set = tx_set(in, number, change, carried);
     std::ostringstream oss;
     binary_archive<true> ar(oss);
     if (!::serialization::serialize(ar, set)) exit(4);
     return encode("xmr-txunsigned", "Monero unsigned tx set\005" + hot->encrypt_with_view_secret_key(oss.str()));
 }
 
-int main() {
+// Sets `keys` and `hot`, and returns the secret spend key.
+static crypto::secret_key make_wallets() {
     crypto::secret_key spend;
     std::string language;
-    if (!crypto::ElectrumWords::words_to_bytes(SEED, spend, language)) return 1;
+    if (!crypto::ElectrumWords::words_to_bytes(SEED, spend, language)) exit(1);
     account_base account;
     account.generate(spend, true, false);
     keys = account.get_keys();
     hot.reset(new wallet2(MAINNET, 1, true));
     hot->generate("", "", keys.m_account_address, keys.m_view_secret_key, false);
+    return spend;
+}
+
+// check-change-address.cpp includes this file and has a main() of its own.
+#ifndef INK_NO_MAIN
+int main() {
+    make_wallets();
 
     printf("// INKOutputFixtures.h — outputs for the wallet of the published 25-word test\n"
            "// seed, and transactions that spend them. Printed by\n"
@@ -242,8 +264,49 @@ int main() {
     print("One output on (0,200).", "kINKOutput0_200UR", outputs_ur({receive({0, 200}, XMR)}));
     print("One output on (0,201).", "kINKOutput0_201UR", outputs_ur({bad}));
     print("One output on (3,7).", "kINKOutput3_7UR", outputs_ur({other}));
+    print("One output on (3,200).", "kINKOutput3_200UR", outputs_ur({receive({3, 200}, XMR)}));
+    print("One output on (3,201), in an account that has received nothing yet.", "kINKOutput3_201UR",
+        outputs_ur({receive({3, 201}, XMR)}));
     print("One output on (50,0).", "kINKOutput50_0UR", outputs_ur({receive({50, 0}, XMR)}));
     print("One output on (51,0).", "kINKOutput51_0UR", outputs_ur({receive({51, 0}, XMR)}));
+
+    // How far one import may enlarge the table: by 40,000 subaddresses. An output on
+    // (50,0) adds the 50 accounts after it, with 200 each, and so do the next ones.
+    std::vector<Output> accounts;
+    for (uint32_t account = 50; account <= 200; account += 50) accounts.push_back(receive({account, 0}, XMR));
+    std::vector<Output> enough = accounts, too_many = accounts;
+    enough.push_back(main_);
+    too_many.push_back(receive({0, 1}, XMR));
+    print("(50,0), (100,0), (150,0), (200,0), (0,0): 40,000 more subaddresses.", "kINK40000SubaddressesUR", outputs_ur(enough));
+    print("The same in the format of older hot wallets.", "kINK40000SubaddressesOldFormatUR", old_outputs_ur(enough));
+    print("The same with (0,1) in place of (0,0): one more.", "kINK40001SubaddressesUR", outputs_ur(too_many));
+    print("The same in the format of older hot wallets.", "kINK40001SubaddressesOldFormatUR", old_outputs_ur(too_many));
+    std::vector<Output> used;
+    for (uint32_t account = 0; account < 50; account++) used.push_back(receive({account, 199}, XMR));
+    print("One output on the last of the 200 subaddresses of each of the 50 accounts.", "kINKEveryAccountUsedUR", outputs_ur(used));
+
+    // How many outputs before the wallet's own, in their transactions, one import
+    // may stand for: 1,000,000.
+    std::vector<Output> behind_enough, behind_too_many;
+    for (int i = 0; i < 15; i++) behind_enough.push_back(receive({0, 0}, XMR, 65535));
+    behind_too_many = behind_enough;
+    behind_enough.push_back(receive({0, 0}, XMR, 1000000 - 15 * 65535));
+    behind_too_many.push_back(receive({0, 0}, XMR, 1000001 - 15 * 65535));
+    print("16 outputs on (0,0), after 1,000,000 others in their transactions.", "kINK1000000PlaceholdersUR", outputs_ur(behind_enough));
+    print("The same after 1,000,001.", "kINK1000001PlaceholdersUR", outputs_ur(behind_too_many));
+
+    // Contents.
+    print("No outputs, as a wallet exports them that has received nothing.", "kINKNoOutputsUR", outputs_ur(std::vector<Output>()));
+    print("No outputs either, but because the hot wallet has the key images of all three: what it exports as new.",
+        "kINKNothingNewUR", outputs_ur(std::vector<wallet2::exported_transfer_details>(), 3));
+    {
+        // As a later version could write them: with something more at the end.
+        auto all = std::make_tuple(uint64_t(0), uint64_t(1), exported({main_}));
+        std::ostringstream oss;
+        binary_archive<true> ar(oss);
+        if (!::serialization::serialize(ar, all)) return 3;
+        print("One output on (0,0), in a format that this version does not know.", "kINKUnknownFormatUR", outputs_body_ur(oss.str() + "more"));
+    }
 
     // Transactions. Each pays 0.5 XMR to somebody else for a fee of 0.1 XMR.
     print("Spends the output on (0,0), and carries kINKBadLastUR's outputs.", "kINKTxWithBadOutputsUR",
@@ -253,7 +316,19 @@ int main() {
     print("Spends the output on (0,150), and carries it.", "kINKTxFrom0_150UR", tx_ur(high, 0, {0, 0}, {high}));
     print("Spends the output on (3,7), with the change to (3,0). It carries no output: only a wallet that has\n"
           "/// imported kINKGoodOutputsUR can sign it.", "kINKTxFrom3_7UR", tx_ur(other, 1, {3, 0}, {}));
+    print("Spends an output on (0,300) that no code here holds, as number 3. A wallet that has imported\n"
+          "/// kINKGoodOutputsUR has that subaddress in its table, and finds only the output missing.", "kINKTxFrom0_300UR",
+        tx_ur(receive({0, 300}, XMR), 3, {0, 0}, {}));
     print("Spends the output on (0,0), and carries it. The change goes to (0,7), which a wallet knows only from its\n"
           "/// table.", "kINKTxWithChangeTo0_7UR", tx_ur(main_, 0, {0, 7}, {main_}));
+    print("The same with the change to (1,0), the main address of an account.", "kINKTxWithChangeTo1_0UR", tx_ur(main_, 0, {1, 0}, {main_}));
+    print("The last account that a wallet knows from the start.", "kINKTxWithChangeTo49_0UR", tx_ur(main_, 0, {49, 0}, {main_}));
+    print("One that a wallet knows only once it has received something on (1,0) or above.", "kINKTxWithChangeTo50_0UR",
+        tx_ur(main_, 0, {50, 0}, {main_}));
+    std::vector<Output> carried = too_many;
+    carried.insert(carried.begin(), main_);
+    print("Spends the output on (0,0), and carries kINK40001SubaddressesUR's outputs too.", "kINKTxWith40001SubaddressesUR",
+        tx_ur(main_, 0, {0, 0}, carried));
     return 0;
 }
+#endif

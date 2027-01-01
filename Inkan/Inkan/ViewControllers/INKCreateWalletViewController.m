@@ -67,13 +67,11 @@
 - (void)generateWalletOnThread:(void (^)(void))giveTimeBack {
     @autoreleasepool {
     INKWallet *wallet = [[INKWallet alloc] initNewWalletWithPassword:@""];
-    // mutableCopy ensures INKZeroString can overwrite the backing buffer.
-    // wallet properties return immutable NSString via [NSString stringWithUTF8String:];
-    // without mutableCopy, INKZeroString would be a no-op (issue 530).
-    NSMutableString *mnemonic = [wallet.mnemonic mutableCopy];
+    // The next screen takes these over and overwrites them.
+    NSMutableString *mnemonic = wallet.mnemonic;
     NSString *address = wallet.primaryAddress;
-    NSMutableString *viewKey = [wallet.secretViewKey mutableCopy];
-    NSMutableString *spendKey = [wallet.secretSpendKey mutableCopy];
+    NSMutableString *viewKey = wallet.secretViewKey;
+    NSMutableString *spendKey = wallet.secretSpendKey;
     [wallet close];
     giveTimeBack();
 
@@ -93,22 +91,15 @@
         self.statusLabel.text = @"Done";
 
         INKSetPassphraseViewController *vc = [[INKSetPassphraseViewController alloc] init];
-        vc.mnemonic = mnemonic;       // copy property — makes independent copy
+        vc.mnemonic = mnemonic;
         vc.cachedAddress = address;
-        vc.cachedViewKey = viewKey;    // copy property — makes independent copy
-        vc.cachedSpendKey = spendKey;  // copy property — makes independent copy
+        vc.cachedViewKey = viewKey;
+        vc.cachedSpendKey = spendKey;
         // Nothing can have been paid to a new wallet before this app was built.
         // Saved with the wallet, so a later app version does not move it.
         vc.restoreHeight = INK_BUILD_RESTORE_HEIGHT;
         vc.isImporting = NO;
         [self.navigationController pushViewController:vc animated:YES];
-
-        // Zero the block-captured key material now that the copy-properties
-        // hold independent copies. Prevents sensitive strings from lingering
-        // in freed heap memory after the block is released.
-        INKZeroString(mnemonic);
-        INKZeroString(viewKey);
-        INKZeroString(spendKey);
     });
     }
 }

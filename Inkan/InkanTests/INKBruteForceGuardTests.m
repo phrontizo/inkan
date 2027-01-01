@@ -4,6 +4,8 @@
 #import <unistd.h>
 #import <fcntl.h>
 #import <sys/stat.h>
+#import <sys/time.h>
+#import <time.h>
 #import "INKBruteForceGuard.h"
 #import "INKSecureStorage.h"
 #import "INKOldFormat.h"
@@ -14,6 +16,8 @@
 - (void)secureDeleteLegacyKeyFile:(NSString *)path;
 - (OSStatus)loadDeviceKeyFromKeychain:(NSString **)key;
 - (OSStatus)addDeviceKeyToKeychain:(NSString *)key;
++ (NSTimeInterval)uptime;
++ (BOOL)readStart:(struct timeval *)start time:(struct timeval *)now;
 @end
 
 typedef OSStatus (*INKLoadKey)(id, SEL, NSString **);
@@ -86,12 +90,17 @@ static void deleteTestKeychainEntry(void) {
     INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
     for (int i = 0; i < 5; i++) [guard recordFailedAttempt];
     [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:1000]];
-    [self addTeardownBlock:^{ [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; }];
+    [self addTeardownBlock:^{
+        chflags([path fileSystemRepresentation], 0);
+        for (NSString *file in @[path, [path stringByAppendingString:@".new"]]) {
+            [[NSFileManager defaultManager] removeItemAtPath:file error:nil];
+        }
+    }];
     return path;
 }
 
 // Any error but "not found" says nothing about whether there is a key. A new one
-// would make the counter file look tampered with, and the wallet would be wiped.
+// would make the counter file unreadable for good, and the count would be lost.
 - (void)testAKeychainErrorNeitherWipesNorReplacesTheDeviceKey {
     for (NSNumber *status in @[@(kMissingEntitlement), @(errSecInteractionNotAllowed), @(errSecDecode)]) {
         NSString *path = [self counterFileWithFiveWrongOnes];
@@ -158,6 +167,190 @@ static void deleteTestKeychainEntry(void) {
         @"There is a count, and no attempt is allowed without it");
 }
 
+#pragma mark - A counter file that cannot be read
+
+- (void)makeUnreadable:(NSString *)path {
+    XCTAssertEqual(chmod([path fileSystemRepresentation], 0), 0);
+}
+
+- (void)makeReadable:(NSString *)path {
+    XCTAssertEqual(chmod([path fileSystemRepresentation], 0600), 0);
+}
+
+// It may be readable again a moment later, and then its count must still be there.
+- (void)testAnUnreadableCounterIsNotTakenForNoCounter {
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    NSData *contents = [NSData dataWithContentsOfFile:path];
+    NSString *key = [self keychainKey];
+    [self makeUnreadable:path];
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    for (int i = 0; i < 3; i++) {
+        [self assertAnHourWithoutACount:guard what:@"unreadable"];
+        XCTAssertFalse([guard cannotKeepCount], @"That would allow any number of attempts");
+        XCTAssertFalse([guard keychainFails]);
+    }
+    [self makeReadable:path];
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], contents);
+    XCTAssertEqual([[guard guardFromChangedFile] failedAttemptCount], (NSInteger)5, @"An open screen finds it too");
+    XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)6);
+    XCTAssertEqualObjects([self keychainKey], key);
+}
+
+// This guard was made when there was no counter yet.
+- (void)testACounterThatAppearsAndCannotBeReadIsNotOverwritten {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [@"test_guard_" stringByAppendingString:[[NSUUID UUID] UUIDString]]];
+    [self addTeardownBlock:^{
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:[path stringByAppendingString:@".new"] error:nil];
+    }];
+    INKBruteForceGuard *early = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertTrue([early isUpToDate], @"There is none, and it knows of none");
+    INKBruteForceGuard *other = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    [other recordFailedAttempt];
+    [other recordFailedAttempt];
+    [self makeUnreadable:path];
+    XCTAssertFalse([early isUpToDate]);
+    XCTAssertEqual([early beginAttempt], INKAttemptTooSoon);
+    [self makeReadable:path];
+    XCTAssertEqual([early beginAttempt], INKAttemptRecorded);
+    XCTAssertEqual([early failedAttemptCount], (NSInteger)3);
+}
+
+// A bad block, or a file that belongs to root since somebody copied files back. The
+// owner could never open the wallet again. Whoever can do this can also delete the
+// file, so it gives nobody anything.
+- (void)testACounterThatStaysUnreadableIsReplacedAfterAnHour {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    NSString *key = [self keychainKey];
+    [self makeUnreadable:path];
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"at once"];
+
+    // Neither ending the app nor trying again and again starts the hour anew.
+    uptime += kHour - 10;
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([guard remainingDelaySeconds], 10);
+    for (int i = 0; i < 2; i++) XCTAssertEqual([guard beginAttempt], INKAttemptTooSoon);
+    XCTAssertNil([NSData dataWithContentsOfFile:path], @"Still the old one");
+
+    uptime += 10;
+    XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)1);
+    [guard attemptWasWrong];
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] failedAttemptCount], (NSInteger)1, @"On the disk");
+    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:[self waitingFileFor:path]]);
+    XCTAssertEqualObjects([self keychainKey], key);
+}
+
+- (void)testARestartStartsTheHourOfAnUnreadableCounterAgainOnce {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    [self makeUnreadable:path];
+    (void)[[INKBruteForceGuard alloc] initWithStoragePath:path];
+    uptime = 100;
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"restarted"];
+    uptime = 200;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], kHour - 100, @"On the disk");
+    uptime = 100 + kHour;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] beginAttempt], INKAttemptRecorded);
+}
+
+// The hour that began then has nothing to say about the next time.
+- (void)testAnHourThatWasNotNeededIsForgotten {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    [self makeUnreadable:path];
+    (void)[[INKBruteForceGuard alloc] initWithStoragePath:path];
+    [self makeReadable:path];
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] failedAttemptCount], (NSInteger)5);
+    uptime += 2 * kHour;
+    [self makeUnreadable:path];
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"the second time"];
+    [self makeReadable:path];
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] failedAttemptCount], (NSInteger)5);
+}
+
+// The same on an unlock screen that stays open and finds the counter by itself.
+- (void)testAnHourThatAnOpenScreenDidNotNeedIsForgotten {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    [self makeUnreadable:path];
+    INKBruteForceGuard *open = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    [self assertAnHourWithoutACount:open what:@"the first time"];
+    [self makeReadable:path];
+    XCTAssertEqual([[open guardFromChangedFile] failedAttemptCount], (NSInteger)5);
+    uptime += 2 * kHour;
+    [self makeUnreadable:path];
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"the second time"];
+    [self makeReadable:path];
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] failedAttemptCount], (NSInteger)5);
+}
+
+// Nobody can read the count again in any case.
+- (void)testAnUnreadableCounterWithoutItsKeyIsReplacedAtOnce {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    deleteTestKeychainEntry();
+    [self makeUnreadable:path];
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"no key"];
+    XCTAssertNotNil([NSData dataWithContentsOfFile:path]);
+    XCTAssertNotNil([self keychainKey]);
+    uptime += kHour;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] beginAttempt], INKAttemptRecorded);
+}
+
+- (void)testNoAttemptIsAllowedWhileAnUnreadableCounterCannotBeReplaced {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    // The Keychain may give the key again.
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    [self makeUnreadable:path];
+    [self failTheNextReads:2 with:kMissingEntitlement];
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([guard beginAttempt], INKAttemptNotRecorded);
+    XCTAssertTrue([guard keychainFails]);
+    XCTAssertEqual([guard beginAttempt], INKAttemptTooSoon, @"It looks again");
+    [self assertAnHourWithoutACount:guard what:@"the Keychain works"];
+
+    // The hour is over, but the old counter stays where it is.
+    uptime += kHour;
+    XCTAssertEqual(chflags([path fileSystemRepresentation], UF_IMMUTABLE), 0);
+    for (int i = 0; i < 2; i++) {
+        guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+        XCTAssertEqual([guard beginAttempt], INKAttemptNotRecorded);
+        XCTAssertFalse([guard shouldWipe]);
+        XCTAssertFalse([guard keychainFails]);
+    }
+    XCTAssertEqual(chflags([path fileSystemRepresentation], 0), 0);
+    XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+}
+
+// Without the hour on the disk, ending the app would start it again for ever, or end it.
+- (void)testTheHourOfAnUnreadableCounterMustBeOnTheDisk {
+    NSString *directory = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+    XCTAssertTrue([[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil]);
+    [self addTeardownBlock:^{
+        chmod([directory fileSystemRepresentation], 0700);
+        [[NSFileManager defaultManager] removeItemAtPath:directory error:nil];
+    }];
+    NSString *path = [directory stringByAppendingPathComponent:@".ink_s0"];
+    [[[INKBruteForceGuard alloc] initWithStoragePath:path] recordFailedAttempt];
+    [self makeUnreadable:path];
+    XCTAssertEqual(chmod([directory fileSystemRepresentation], 0500), 0);
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([guard beginAttempt], INKAttemptNotRecorded);
+    XCTAssertEqual(chmod([directory fileSystemRepresentation], 0700), 0);
+    XCTAssertEqual([guard beginAttempt], INKAttemptTooSoon, @"It looks again");
+    [self assertAnHourWithoutACount:guard what:@"now it can be written"];
+}
+
 #pragma mark - The device key is gone
 
 static const NSTimeInterval kHour = 3600;
@@ -179,7 +372,6 @@ static const NSTimeInterval kHour = 3600;
     XCTAssertEqual([guard failedAttemptCount], (NSInteger)0, @"%@", what);
 }
 
-// Nobody has touched the counter file, so this is not tampering.
 - (void)testAMissingDeviceKeyCausesAnHoursDelayAndNoWipe {
     for (NSNumber *count in @[@0, @5, @9, @10]) {
         NSString *path = [self counterFileWithFiveWrongOnes];
@@ -264,7 +456,7 @@ static const NSTimeInterval kHour = 3600;
     INKBruteForceGuard *next = [[INKBruteForceGuard alloc] initWithStoragePath:path];
     XCTAssertEqualWithAccuracy([[next valueForKey:@"lastAttempt"] timeIntervalSinceDate:began], 0, 0.001);
 
-    [next setValue:[NSDate dateWithTimeIntervalSinceNow:60] forKey:@"lastAttempt"];
+    [next setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSinceNow:60]];
     XCTAssertFalse([next isDelayElapsed], @"Nor does it end while the app runs");
     XCTAssertEqual([next remainingDelaySeconds], kHour);
 }
@@ -375,7 +567,7 @@ static const NSTimeInterval kHour = 3600;
     INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
     XCTAssertFalse([guard shouldWipe]);
     XCTAssertEqual([guard beginAttempt], INKAttemptNotRecorded);
-    XCTAssertNil([self keychainKey], @"The old counter would look tampered with under a new key");
+    XCTAssertNil([self keychainKey], @"The old counter could not be read under a new key");
     XCTAssertEqual(chmod([directory fileSystemRepresentation], 0), 0);
     XCTAssertFalse([guard cannotKeepCount], @"The counter may be there");
     XCTAssertEqual(chmod([directory fileSystemRepresentation], 0700), 0);
@@ -384,8 +576,7 @@ static const NSTimeInterval kHour = 3600;
     [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"on the disk"];
 }
 
-// The new key and the new counter cannot be stored in one step. A key without
-// its counter would make the old counter look tampered with.
+// The new key and the new counter cannot be stored in one step.
 - (void)testStoppingTheAppWhileTheKeyIsReplacedDoesNotWipe {
     for (NSNumber *stored in @[@NO, @YES]) {
         NSString *path = [self counterFileWithFiveWrongOnes];
@@ -436,19 +627,554 @@ static const NSTimeInterval kHour = 3600;
     XCTAssertEqualObjects([self keychainKey], key);
 }
 
-// A file next to the counter must not become a way round the tampering check.
+// A file next to the counter must not become a way round the hour.
 - (void)testAWaitingCounterIsUsedOnlyIfItSaysThatTheKeyWasGone {
     NSString *path = [self counterFileWithFiveWrongOnes];
     NSData *ordinary = [NSData dataWithContentsOfFile:path];
-    NSMutableData *altered = [ordinary mutableCopy];
-    ((uint8_t *)altered.mutableBytes)[altered.length - 1] ^= 1;
+    NSData *altered = [self damaged:ordinary];
     for (NSData *waiting in @[ordinary, altered, [NSData data]]) {
         XCTAssertTrue([altered writeToFile:path atomically:YES]);
         XCTAssertTrue([waiting writeToFile:[self waitingFileFor:path] atomically:YES]);
-        XCTAssertTrue([[[INKBruteForceGuard alloc] initWithStoragePath:path] shouldWipe]);
+        [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"at once"];
+        [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"on the disk"];
     }
     [[NSFileManager defaultManager] removeItemAtPath:[self waitingFileFor:path] error:nil];
 }
+
+#pragma mark - A damaged counter file
+
+- (NSData *)damaged:(NSData *)file {
+    NSMutableData *altered = [file mutableCopy];
+    ((uint8_t *)altered.mutableBytes)[altered.length - 1] ^= 1;
+    return altered;
+}
+
+- (NSData *)counterFileHolding:(id)object {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NSData *plaintext = [NSKeyedArchiver archivedDataWithRootObject:object];
+#pragma clang diagnostic pop
+    return [INKSecureStorage encryptData:plaintext withDeviceKey:[self keychainKey]];
+}
+
+// Whoever can damage the file can also delete it, and then has a count of zero at
+// once. So a wipe would only punish an owner whose phone wrote the file badly.
+- (void)testADamagedCounterCausesAnHoursDelayAndNoWipe {
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    NSData *intact = [NSData dataWithContentsOfFile:path];
+    NSString *key = [self keychainKey];
+    NSDictionary *files = @{
+        @"altered": [self damaged:intact],
+        @"cut short": [intact subdataWithRange:NSMakeRange(0, intact.length / 2)],
+        @"empty": [NSData data],
+        @"not an archive": [INKSecureStorage encryptData:[@"no archive" dataUsingEncoding:NSUTF8StringEncoding]
+                                           withDeviceKey:key],
+        @"not a dictionary": [self counterFileHolding:@[@1]],
+        @"without a time": [self counterFileHolding:@{@"attempts": @0}],
+        @"without a number": [self counterFileHolding:@{@"attempts": [NSNull null], @"lastAttempt": [NSNull null]}],
+        @"with a text": [self counterFileHolding:@{@"attempts": @0, @"lastAttempt": @"now"}],
+    };
+    for (NSString *what in files) {
+        XCTAssertTrue([files[what] writeToFile:path atomically:YES]);
+        INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+        [self assertAnHourWithoutACount:guard what:what];
+        NSDate *began = [guard valueForKey:@"lastAttempt"];
+        NSData *file = [NSData dataWithContentsOfFile:path];
+        usleep(20000);
+        // Ending the app neither ends the hour nor starts it again.
+        guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+        [self assertAnHourWithoutACount:guard what:what];
+        XCTAssertEqualWithAccuracy([[guard valueForKey:@"lastAttempt"] timeIntervalSinceDate:began], 0, 0.001, @"%@", what);
+        XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], file, @"%@", what);
+        XCTAssertEqualObjects([self keychainKey], key, @"%@", what);
+
+        [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSinceNow:-kHour - 1]];
+        guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+        XCTAssertNil([guard lostCountWarning], @"%@", what);
+        XCTAssertEqual([guard beginAttempt], INKAttemptRecorded, @"%@", what);
+        XCTAssertEqual([guard failedAttemptCount], (NSInteger)1, @"%@", what);
+    }
+}
+
+// Another screen's guard may find it first.
+- (void)testACounterDamagedWhileTheAppRunsCausesTheHourToo {
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertTrue([[self damaged:[NSData dataWithContentsOfFile:path]] writeToFile:path atomically:YES]);
+    XCTAssertEqual([guard beginAttempt], INKAttemptTooSoon);
+    [self assertAnHourWithoutACount:guard what:@"the one that was there"];
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"a new one"];
+}
+
+// Nothing may be tried while the hour is not on the disk: ending the app would end it.
+- (void)testNoAttemptIsAllowedWhileADamagedCounterCannotBeReplaced {
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    NSData *file = [self damaged:[NSData dataWithContentsOfFile:path]];
+    XCTAssertTrue([file writeToFile:path atomically:YES]);
+    XCTAssertEqual(chflags([path fileSystemRepresentation], UF_IMMUTABLE), 0);
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    for (int i = 0; i < 3; i++) {
+        XCTAssertFalse([guard shouldWipe]);
+        XCTAssertFalse([guard keychainFails]);
+        XCTAssertEqual([guard beginAttempt], INKAttemptNotRecorded);
+        XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], file);
+    }
+    XCTAssertEqual(chflags([path fileSystemRepresentation], 0), 0);
+    XCTAssertEqual([guard beginAttempt], INKAttemptTooSoon);
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"on the disk"];
+}
+
+- (void)testStoppingTheAppWhileADamagedCounterIsReplacedDoesNotWipe {
+    SEL selector = NSSelectorFromString(@"moveOverCounter:");
+    for (NSNumber *moved in @[@NO, @YES]) {
+        NSString *path = [self counterFileWithFiveWrongOnes];
+        XCTAssertTrue([[self damaged:[NSData dataWithContentsOfFile:path]] writeToFile:path atomically:YES]);
+        __block BOOL stops = YES;
+        [self replace:selector with:^id(IMP original) {
+            return ^BOOL(id me, NSString *from) {
+                BOOL done = (stops && !moved.boolValue) ? NO : ((BOOL (*)(id, SEL, NSString *))original)(me, selector, from);
+                if (stops) [NSException raise:@"INKStopped" format:@"here"];
+                return done;
+            };
+        }];
+        XCTAssertThrowsSpecificNamed((void)[[INKBruteForceGuard alloc] initWithStoragePath:path], NSException, @"INKStopped");
+        stops = NO;
+        for (int i = 0; i < 2; i++) {
+            [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:moved.description];
+        }
+        [[NSFileManager defaultManager] removeItemAtPath:[path stringByAppendingString:@".tmp"] error:nil];
+    }
+}
+
+- (void)testTenWrongPassphrasesAfterADamagedCounterStillWipe {
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    XCTAssertTrue([[NSData data] writeToFile:path atomically:YES]);
+    NSDate *longAgo = [NSDate dateWithTimeIntervalSince1970:1000];
+    for (int i = 1; i <= 10; i++) {
+        INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+        [guard setLastAttemptTimestamp:longAgo];
+        XCTAssertEqual([guard beginAttempt], INKAttemptRecorded, @"%d", i);
+        [guard attemptWasWrong];
+        XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] shouldWipe], i == 10, @"%d", i);
+    }
+}
+
+#pragma mark - The phone's clock and restarts
+
+/// Moves the clock, as somebody can in the phone's settings, until the test ends.
+- (void)setTheClockAheadBy:(NSTimeInterval)seconds {
+    Method method = class_getClassMethod([NSDate class], @selector(date));
+    typedef NSDate *(*Now)(id, SEL);
+    Now original = (Now)method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^NSDate *(id me) {
+        return [original(me, @selector(date)) dateByAddingTimeInterval:seconds];
+    }));
+    [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+}
+
+/// The seconds since the phone was started, until the test ends; negative if unknown.
+- (void)setTheUptimeTo:(NSTimeInterval (^)(void))uptime {
+    Method method = class_getClassMethod([INKBruteForceGuard class], @selector(uptime));
+    XCTAssertTrue(method != NULL);
+    if (!method) return;
+    IMP original = method_setImplementation(method, imp_implementationWithBlock(^NSTimeInterval(id __unused me) {
+        return uptime();
+    }));
+    [self addTeardownBlock:^{ method_setImplementation(method, original); }];
+}
+
+/// What the kernel of the phone says until the test ends, for a phone that has been on
+/// for `uptime` and whose clock is set to `clock`, in seconds since 1970. Setting the
+/// clock moves the start too. Both are 32 bits wide there. It says nothing if `uptime`
+/// is negative.
+- (void)setTheUptimeTo:(NSTimeInterval (^)(void))uptime andTheClockTo:(long long (^)(void))clock {
+    Method read = class_getClassMethod([INKBruteForceGuard class], @selector(readStart:time:));
+    IMP oldRead = method_setImplementation(read, imp_implementationWithBlock(
+        ^BOOL(id __unused me, struct timeval *start, struct timeval *now) {
+        if (uptime() < 0) return NO;
+        *start = (struct timeval){(int32_t)(uint32_t)(clock() - (long long)uptime()), 0};
+        *now = (struct timeval){(int32_t)(uint32_t)clock(), 0};
+        return YES;
+    }));
+    Method date = class_getClassMethod([NSDate class], @selector(date));
+    IMP oldDate = method_setImplementation(date, imp_implementationWithBlock(^NSDate *(id __unused me) {
+        return [NSDate dateWithTimeIntervalSince1970:(int32_t)(uint32_t)clock()];
+    }));
+    [self addTeardownBlock:^{
+        method_setImplementation(read, oldRead);
+        method_setImplementation(date, oldDate);
+    }];
+}
+
+/// The time the phone has been awake since it was started, until the test ends.
+- (void)setTheTimeAwakeTo:(NSTimeInterval (^)(void))awake {
+    Method method = class_getInstanceMethod([[NSProcessInfo processInfo] class], @selector(systemUptime));
+    IMP original = method_setImplementation(method, imp_implementationWithBlock(^NSTimeInterval(id __unused me) {
+        return awake();
+    }));
+    [self addTeardownBlock:^{ method_setImplementation(method, original); }];
+}
+
+- (NSString *)counterFileWith:(int)count {
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    [guard reset];
+    for (int i = 0; i < count; i++) [guard recordFailedAttempt];
+    return path;
+}
+
+- (void)testTheUptimeIncludesTheTimeAsleep {
+    XCTAssertTrue([INKBruteForceGuard respondsToSelector:@selector(uptime)]);
+    if (![INKBruteForceGuard respondsToSelector:@selector(uptime)]) return;
+    struct timespec now;
+    XCTAssertEqual(clock_gettime(CLOCK_MONOTONIC, &now), 0);
+    XCTAssertEqualWithAccuracy([INKBruteForceGuard uptime], now.tv_sec + now.tv_nsec / 1e9, 2);
+}
+
+- (void)testSettingTheClockDoesNotShortenADelay {
+    for (NSNumber *ahead in @[@31, @(86400 * 365), @-60, @(-86400.0 * 365)]) {
+        NSString *path = [self counterFileWith:4];
+        INKBruteForceGuard *open = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+        [self setTheClockAheadBy:ahead.doubleValue];
+        for (INKBruteForceGuard *guard in @[open, [[INKBruteForceGuard alloc] initWithStoragePath:path]]) {
+            XCTAssertFalse([guard isDelayElapsed], @"%@", ahead);
+            XCTAssertGreaterThan([guard remainingDelaySeconds], 25, @"%@", ahead);
+            XCTAssertLessThanOrEqual([guard remainingDelaySeconds], 30, @"%@", ahead);
+            XCTAssertEqual([guard beginAttempt], INKAttemptTooSoon, @"%@", ahead);
+        }
+        [self setTheClockAheadBy:-ahead.doubleValue];
+    }
+}
+
+static const long long kNewYear2027 = 1798761600, kEndOf32Bits = 1LL << 31; // the latter in 2038
+
+/// Clocks that somebody can set and that the phone was not made for. Its start is then
+/// at or before 1970, or it and the present time are on different sides of 2038.
+- (NSArray *)clocksAtTheLimitsWithAnUptimeOf:(long long)uptime {
+    return @[@0, @60, @(uptime - 1), @(uptime), @(uptime + 1), @(kEndOf32Bits - 1), @(kEndOf32Bits),
+             @(kEndOf32Bits + uptime - 1), @(kEndOf32Bits + uptime), @(kEndOf32Bits + uptime + 1)];
+}
+
+- (void)testTheUptimeIsRightWhateverTheClockSays {
+    __block long long clock = 0;
+    [self setTheUptimeTo:^NSTimeInterval { return 5000; } andTheClockTo:^long long { return clock; }];
+    for (NSNumber *set in [@[@(kNewYear2027)] arrayByAddingObjectsFromArray:[self clocksAtTheLimitsWithAnUptimeOf:5000]]) {
+        clock = set.longLongValue;
+        XCTAssertEqual([INKBruteForceGuard uptime], 5000, @"%@", set);
+    }
+}
+
+// Set to such a time and back, the clock must not end a delay: anybody who holds the
+// unlocked phone can do that.
+- (void)testSettingTheClockToALimitAndBackDoesNotEndADelay {
+    __block long long clock = kNewYear2027;
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; } andTheClockTo:^long long { return clock; }];
+    for (NSNumber *set in [self clocksAtTheLimitsWithAnUptimeOf:5010]) {
+        for (NSNumber *count in @[@4, @9, @0]) { // none: the hour after a damaged counter
+            uptime = 5000;
+            NSString *path = [self counterFileWith:count.intValue];
+            if (!count.intValue) XCTAssertTrue([[NSData data] writeToFile:path atomically:YES]);
+            INKBruteForceGuard *open = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+            NSTimeInterval delay = count.intValue == 4 ? 30 : kHour;
+            XCTAssertEqual([open remainingDelaySeconds], delay, @"Precondition");
+            NSData *file = [NSData dataWithContentsOfFile:path];
+            NSString *what = [NSString stringWithFormat:@"clock at %@ after %@", set, count];
+
+            uptime = 5010;
+            clock = set.longLongValue;
+            XCTAssertEqual([open remainingDelaySeconds], delay - 10, @"%@", what);
+            XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] beginAttempt], INKAttemptTooSoon, @"%@", what);
+            uptime = 5020;
+            clock = kNewYear2027 + 20;
+            INKBruteForceGuard *next = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+            XCTAssertEqual([next remainingDelaySeconds], delay - 20, @"%@", what);
+            XCTAssertEqual([next beginAttempt], INKAttemptTooSoon, @"%@", what);
+            XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], file, @"%@", what);
+
+            // Nor is it any longer.
+            clock = set.longLongValue;
+            uptime = 5000 + delay;
+            XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] beginAttempt], INKAttemptRecorded, @"%@", what);
+            clock = kNewYear2027;
+        }
+    }
+}
+
+- (void)testADelayEndsWhateverTheClockSays {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    for (NSNumber *ahead in @[@0, @(-86400.0 * 365), @(86400.0 * 365)]) {
+        NSString *path = [self counterFileWith:4];
+        [self setTheClockAheadBy:ahead.doubleValue];
+        uptime += 29;
+        XCTAssertEqualWithAccuracy([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 1, 0.001);
+        uptime += 1;
+        XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] beginAttempt], INKAttemptRecorded, @"%@", ahead);
+        [self setTheClockAheadBy:-ahead.doubleValue];
+    }
+}
+
+// Nobody can say how long the phone was off without believing its clock.
+- (void)testARestartOfThePhoneStartsADelayAgainOnce {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    NSString *path = [self counterFileWith:4];
+    uptime = 5031;
+    XCTAssertTrue([[[INKBruteForceGuard alloc] initWithStoragePath:path] isDelayElapsed], @"Precondition");
+
+    uptime = 100;
+    [self setTheClockAheadBy:86400];
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([guard remainingDelaySeconds], 30);
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)4);
+    uptime = 110;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 20, @"It is on the disk");
+    uptime = 130;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] beginAttempt], INKAttemptRecorded);
+
+    // An hour for a lost count is no different.
+    path = [self counterFileWithFiveWrongOnes];
+    XCTAssertTrue([[NSData data] writeToFile:path atomically:YES]);
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"damaged"];
+    uptime = 20;
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"restarted"];
+    uptime = 20 + kHour;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] beginAttempt], INKAttemptRecorded);
+}
+
+// The kernel may keep the start in whole seconds, so setting the clock can move
+// this by up to a second.
+- (void)testASmallStepBackIsNoRestart {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    NSString *path = [self counterFileWith:4];
+    NSData *file = [NSData dataWithContentsOfFile:path];
+    uptime = 4999;
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([guard remainingDelaySeconds], 30);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], file);
+    uptime = 5030;
+    XCTAssertTrue([guard isDelayElapsed]);
+}
+
+- (void)testAnAttemptThatDoesNotCountLeavesTheTimeOfTheOneBefore {
+    __block NSTimeInterval uptime = 5000;
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; }];
+    NSString *path = [self counterFileWith:4];
+    uptime = 5040;
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+    XCTAssertEqual([guard remainingDelaySeconds], 60);
+    [guard attemptDoesNotCount];
+    XCTAssertTrue([guard isDelayElapsed]);
+    XCTAssertTrue([[[INKBruteForceGuard alloc] initWithStoragePath:path] isDelayElapsed]);
+}
+
+/// What a build that knows only the clock writes.
+- (void)write:(NSInteger)attempts secondsAgo:(NSTimeInterval)ago to:(NSString *)path {
+    NSTimeInterval last = [[NSDate dateWithTimeIntervalSinceNow:-ago] timeIntervalSince1970];
+    NSDictionary *state = @{@"attempts": @(attempts), @"lastAttempt": @(last), @"undecided": @NO, @"countLost": @NO};
+    XCTAssertTrue([[self counterFileHolding:state] writeToFile:path atomically:YES]);
+}
+
+- (void)testACounterThatKnowsOnlyTheClockGoesOnFromThere {
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    [self write:6 secondsAgo:100 to:path];
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)6);
+    XCTAssertEqualWithAccuracy([guard remainingDelaySeconds], 200, 2);
+    // From now on the clock makes no difference to it.
+    [self setTheClockAheadBy:86400];
+    XCTAssertEqualWithAccuracy([guard remainingDelaySeconds], 200, 2);
+    XCTAssertEqualWithAccuracy([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 200, 2);
+    [self setTheClockAheadBy:-86400];
+
+    // Its delay is over, also if that was before the phone was last started.
+    [self setTheUptimeTo:^NSTimeInterval { return 50; }];
+    [self write:9 secondsAgo:3601 to:path];
+    NSData *file = [NSData dataWithContentsOfFile:path];
+    guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertTrue([guard isDelayElapsed]);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], file, @"Nothing to write yet");
+    XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)10);
+
+    // The clock was ahead then, or has been set back since.
+    [self write:4 secondsAgo:-86400 to:path];
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 30);
+}
+
+// Earlier builds accept more values than they know, but only numbers and nulls.
+- (void)testAnEarlierBuildCanReadTheCounter {
+    NSString *path = [self counterFileWith:4];
+    NSData *plaintext = [INKSecureStorage decryptData:[NSData dataWithContentsOfFile:path] withDeviceKey:[self keychainKey]];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NSDictionary *state = [NSKeyedUnarchiver unarchiveObjectWithData:plaintext];
+#pragma clang diagnostic pop
+    XCTAssertEqualObjects(state[@"attempts"], @4);
+    XCTAssertEqualWithAccuracy([state[@"lastAttempt"] doubleValue], [[NSDate date] timeIntervalSince1970], 5);
+    XCTAssertEqualObjects(state[@"undecided"], @NO);
+    XCTAssertEqualObjects(state[@"countLost"], @NO);
+    XCTAssertEqualWithAccuracy([state[@"lastUptime"] doubleValue], [INKBruteForceGuard uptime], 5);
+    for (id value in state.allValues) {
+        XCTAssertTrue([value isKindOfClass:[NSNumber class]] || value == [NSNull null], @"%@", value);
+    }
+}
+
+// Should the kernel not answer for once, the clock is still not to be believed.
+- (void)testADelayIsNotOverWhileTheUptimeIsUnknown {
+    __block long long clock = kNewYear2027;
+    __block NSTimeInterval uptime = 5000;
+    [self setTheTimeAwakeTo:^NSTimeInterval { return 700; }];
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; } andTheClockTo:^long long { return clock; }];
+    NSString *path = [self counterFileWith:4];
+    INKBruteForceGuard *open = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    NSData *file = [NSData dataWithContentsOfFile:path];
+    uptime = -1;
+    for (NSNumber *set in @[@60, @(kNewYear2027 + 86400)]) {
+        clock = set.longLongValue;
+        for (INKBruteForceGuard *guard in @[open, [[INKBruteForceGuard alloc] initWithStoragePath:path]]) {
+            XCTAssertEqual([guard remainingDelaySeconds], 30, @"%@", set);
+            XCTAssertEqual([guard beginAttempt], INKAttemptTooSoon, @"%@", set);
+        }
+    }
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], file, @"The time of the attempt is kept");
+    uptime = 5012;
+    XCTAssertEqual([open remainingDelaySeconds], 18);
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 18);
+}
+
+// It was unknown at the attempt. That is not the counter of an earlier build, which
+// goes by the clock once more.
+- (void)testAnAttemptWithoutAnUptimeStartsItsDelayAgainOnce {
+    __block long long clock = kNewYear2027;
+    __block NSTimeInterval uptime = -1;
+    [self setTheTimeAwakeTo:^NSTimeInterval { return 700; }];
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; } andTheClockTo:^long long { return clock; }];
+    NSString *path = [self counterFileWith:4];
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 30);
+    clock += 86400;
+    uptime = 5000;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 30);
+    clock += 86400;
+    uptime = 5010;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 20, @"It is on the disk");
+    uptime = 5030;
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)5);
+}
+
+- (void)testACounterThatKnowsOnlyTheClockWaitsForTheUptime {
+    __block long long clock = (long long)[[NSDate date] timeIntervalSince1970];
+    __block NSTimeInterval uptime = -1;
+    [self setTheTimeAwakeTo:^NSTimeInterval { return 700; }];
+    [self setTheUptimeTo:^NSTimeInterval { return uptime; } andTheClockTo:^long long { return clock; }];
+    NSString *path = [self counterFileWithFiveWrongOnes];
+    [self write:6 secondsAgo:100 to:path];
+    NSData *file = [NSData dataWithContentsOfFile:path];
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 300);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], file);
+    uptime = 50;
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqualWithAccuracy([guard remainingDelaySeconds], 200, 3, @"By the clock, this once");
+    clock += 86400;
+    XCTAssertEqualWithAccuracy([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 200, 3);
+
+    // Looked at while the clock is before the attempt, it starts again instead.
+    [self write:6 secondsAgo:100 to:path];
+    clock = 60;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 300);
+    clock = kNewYear2027 + 86400;
+    uptime = 60;
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] remainingDelaySeconds], 290);
+}
+
+// A kernel that never answers must not lock the owner out for good.
+- (void)testADelayEndsAlsoIfTheUptimeStaysUnknown {
+    __block NSTimeInterval awake = 700;
+    [self setTheTimeAwakeTo:^NSTimeInterval { return awake; }];
+    [self setTheUptimeTo:^NSTimeInterval { return -1; } andTheClockTo:^long long { return kNewYear2027; }];
+    NSString *path = [self counterFileWith:4];
+    awake = 720;
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([guard remainingDelaySeconds], 30, @"Only what this guard has seen for itself");
+    awake = 749;
+    XCTAssertEqual([guard beginAttempt], INKAttemptTooSoon);
+    XCTAssertEqual([guard remainingDelaySeconds], 1);
+    awake = 750;
+    XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+    XCTAssertEqual([guard remainingDelaySeconds], 60);
+}
+
+/// The next attempt, which was right, with a guard of its own as on a new screen.
+- (INKBruteForceGuard *)correctAttemptAt:(NSString *)path {
+    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    [guard setLastAttemptTimestamp:[NSDate dateWithTimeIntervalSince1970:1000]];
+    XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+    [guard attemptWasCorrect];
+    XCTAssertEqual([guard failedAttemptCount], (NSInteger)0);
+    return guard;
+}
+
+// A correct passphrase clears the count, but an unlock can end before anybody has been
+// told of it.
+- (void)testTheAttemptsBeforeACorrectOneAreKeptUntilTheyHaveBeenShown {
+    for (NSNumber *count in @[@0, @1, @5]) {
+        NSString *path = [self counterFileWith:count.intValue];
+        XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] attemptsNotShown], (NSInteger)0);
+        XCTAssertEqual([[self correctAttemptAt:path] attemptsNotShown], count.integerValue);
+        // Interrupted attempts and wrong ones since are added.
+        INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+        XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+        [guard attemptDoesNotCount];
+        XCTAssertEqual([guard attemptsNotShown], count.integerValue);
+        XCTAssertEqual([guard beginAttempt], INKAttemptRecorded);
+        [guard attemptWasWrong];
+        guard = [self correctAttemptAt:path];
+        XCTAssertEqual([guard attemptsNotShown], count.integerValue + 1);
+        XCTAssertEqual([guard requiredDelaySeconds], 0, @"They count for nothing else");
+        XCTAssertFalse([guard shouldWipe]);
+
+        [guard attemptsWereShown];
+        XCTAssertEqual([guard attemptsNotShown], (NSInteger)0);
+        XCTAssertEqual([[self correctAttemptAt:path] attemptsNotShown], (NSInteger)0);
+    }
+}
+
+- (void)testShowingTheAttemptsWritesOnlyWhatIsNew {
+    NSString *path = [self counterFileWith:0];
+    INKBruteForceGuard *guard = [self correctAttemptAt:path];
+    NSData *file = [NSData dataWithContentsOfFile:path];
+    [guard attemptsWereShown];
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:path], file, @"There were none");
+
+    // Another guard has counted one since: that must not be lost.
+    path = [self counterFileWith:2];
+    guard = [self correctAttemptAt:path];
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] beginAttempt], INKAttemptRecorded);
+    [guard attemptsWereShown];
+    INKBruteForceGuard *next = [[INKBruteForceGuard alloc] initWithStoragePath:path];
+    XCTAssertEqual([next failedAttemptCount], (NSInteger)1);
+    XCTAssertEqual([next attemptsNotShown], (NSInteger)2, @"Shown once more");
+
+    // A wipe has deleted the file: none may be made for a wallet that is not there.
+    path = [self counterFileWith:2];
+    guard = [self correctAttemptAt:path];
+    XCTAssertEqual(unlink([path fileSystemRepresentation]), 0);
+    [guard attemptsWereShown];
+    XCTAssertFalse([[NSFileManager defaultManager] fileExistsAtPath:path]);
+
+    // A wallet that is made after that begins with nothing to show.
+    path = [self counterFileWith:2];
+    guard = [self correctAttemptAt:path];
+    [guard reset];
+    XCTAssertEqual([[[INKBruteForceGuard alloc] initWithStoragePath:path] attemptsNotShown], (NSInteger)0);
+}
+
+#pragma mark - Several guards and older files
 
 // The first answer of the Keychain is an error; the next one is that there is
 // no key. A key made then, without a counter, would lead to the wipe.
@@ -619,34 +1345,22 @@ static const NSTimeInterval kHour = 3600;
     XCTAssertEqualObjects(key, key2, @"Device key should be stable");
 }
 
+// Never the bundle identifier or anything else that can be guessed.
 - (void)testDeviceKeyNeverFallsBackToBundleIdentifier {
-    // Verify that deviceKey can only return a random hex string or nil,
-    // never the predictable bundle identifier. This guards against
-    // entropy exhaustion attacks (issue #94).
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"test_guard_no_fallback"];
-    // Clean up any pre-existing device key from Keychain
-    deleteTestKeychainEntry();
-
-    INKBruteForceGuard *g = [[INKBruteForceGuard alloc] initWithStoragePath:path];
-    NSString *key = [g deviceKey];
-
-    // The key must either be nil (secure failure) or a 64-char hex string
-    // (32 random bytes). It must NEVER be the bundle identifier.
-    NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.phrontizo.inkan";
-    NSString *hardcoded = @"com.phrontizo.inkan";
-    if (key != nil) {
-        XCTAssertFalse([key isEqualToString:bundleId],
-            @"Device key must not fall back to bundle identifier");
-        XCTAssertFalse([key isEqualToString:hardcoded],
-            @"Device key must not fall back to hardcoded bundle identifier");
-        XCTAssertEqual(key.length, 64u,
-            @"Device key must be 64-char hex (32 random bytes), got length %lu",
-            (unsigned long)key.length);
+    NSMutableSet *keys = [NSMutableSet set];
+    for (int i = 0; i < 2; i++) {
+        deleteTestKeychainEntry();
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        NSString *key = [[[INKBruteForceGuard alloc] initWithStoragePath:path] deviceKey];
+        XCTAssertNotNil(key);
+        if (!key) return;
+        // 32 random bytes in hex
+        XCTAssertNotEqual([key rangeOfString:@"^[0-9a-f]{64}$" options:NSRegularExpressionSearch].location,
+                          (NSUInteger)NSNotFound);
+        [keys addObject:key];
     }
-    // nil is acceptable — it means secure random failed and code refused
-    // to use a predictable fallback
-
-    // Clean up
+    XCTAssertEqual(keys.count, (NSUInteger)2, @"Another one each time");
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     deleteTestKeychainEntry();
 }
@@ -660,16 +1374,16 @@ static const NSTimeInterval kHour = 3600;
                    @"Attempts beyond table size must return max delay, not 0");
 }
 
-- (void)testBundleIdEncryptedFileTriggersMaxAttemptsNotMigration {
+- (void)testAFileEncryptedWithTheBundleIdIsNotRead {
     // Issue 346: An attacker who can write to the guard file path could craft
     // a ciphertext encrypted with the known bundle identifier and inject an
     // arbitrary attempt count (e.g., zero), resetting the brute-force counter.
     // The legacy fallback that attempted decryption with the bundle ID must be
-    // removed. Files encrypted with the bundle ID should be treated as tampered.
+    // removed. Files encrypted with the bundle ID are damaged ones.
     NSString *path = [NSTemporaryDirectory()
         stringByAppendingPathComponent:@"test_guard_bundle_id_attack"];
 
-    // Clean slate. There is a device key: without one it would not be tampering.
+    // Clean slate, with a device key.
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     XCTAssertNotNil([self.guard deviceKey]);
 
@@ -685,29 +1399,23 @@ static const NSTimeInterval kHour = 3600;
     NSData *attackerEncrypted = [INKSecureStorage encryptData:plaintext withDeviceKey:bundleKey];
     [attackerEncrypted writeToFile:path atomically:YES];
 
-    // Load the guard. It must NOT decrypt with the bundle ID and must treat
-    // the file as tampered (max attempts = wipe threshold).
-    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
-
-    XCTAssertTrue([guard shouldWipe],
-        @"Bundle-ID-encrypted file must trigger tamper detection, not reset counter to 0");
-    XCTAssertEqual([guard failedAttemptCount], 10,
-        @"Tampered guard file must set attempts to max (wipe threshold)");
+    // It must NOT decrypt with the bundle ID: that count of zero would let
+    // somebody go on at once.
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"bundle ID"];
 
     // Clean up
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     deleteTestKeychainEntry();
 }
 
-- (void)testLegacyKeyEncryptedFileTriggersTamperDetection {
+- (void)testAFileInTheLegacyFormatIsNotRead {
     // Updated from Issue 242 migration test. After Issue 346, the legacy
     // bundle-ID fallback was removed because it allowed a brute-force counter
-    // reset attack. Files encrypted with the legacy key are now treated as
-    // tampered (max attempts) rather than migrated.
+    // reset attack. Files encrypted with the legacy key are not migrated.
     NSString *path = [NSTemporaryDirectory()
-        stringByAppendingPathComponent:@"test_guard_legacy_tamper"];
+        stringByAppendingPathComponent:@"test_guard_legacy"];
 
-    // Clean slate. There is a device key: without one it would not be tampering.
+    // Clean slate, with a device key.
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     XCTAssertNotNil([self.guard deviceKey]);
 
@@ -723,41 +1431,7 @@ static const NSTimeInterval kHour = 3600;
     NSData *legacyEncrypted = [INKSecureStorage encryptData:plaintext withPassphrase:legacyKey];
     [legacyEncrypted writeToFile:path atomically:YES];
 
-    // Load the guard. Since Issue 346 removed the legacy-key fallback,
-    // this must fail to decrypt and trigger tamper detection (max attempts).
-    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
-
-    XCTAssertTrue([guard shouldWipe],
-        @"Legacy-key file must trigger tamper detection (no fallback to bundle ID)");
-    XCTAssertEqual([guard failedAttemptCount], 10,
-        @"Legacy-key file must set attempts to max (wipe threshold)");
-
-    // Clean up
-    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-    deleteTestKeychainEntry();
-}
-
-- (void)testCorruptedArchiveDataDoesNotCrash {
-    // Write a valid encrypted file that contains non-archive data.
-    // When decrypted, NSKeyedUnarchiver should not crash the app.
-    NSString *path = [NSTemporaryDirectory()
-        stringByAppendingPathComponent:@"test_guard_corrupt_archive"];
-
-    // Create a guard first to generate the device key in Keychain
-    INKBruteForceGuard *setupGuard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
-    [setupGuard reset];
-    NSString *deviceKey = [setupGuard deviceKey];
-
-    // Now encrypt garbage data (not a valid NSKeyedArchiver archive) with the device key
-    NSData *garbage = [@"this is not a valid archive" dataUsingEncoding:NSUTF8StringEncoding];
-    NSData *encrypted = [INKSecureStorage encryptData:garbage withDeviceKey:deviceKey];
-    [encrypted writeToFile:path atomically:YES];
-
-    // Loading this corrupted guard file should not crash and should treat
-    // the data as tampered (max attempts) to prevent brute-force counter reset.
-    INKBruteForceGuard *guard = [[INKBruteForceGuard alloc] initWithStoragePath:path];
-    XCTAssertTrue([guard shouldWipe],
-        @"Corrupted archive data must trigger wipe (treat as tampered), not reset to 0");
+    [self assertAnHourWithoutACount:[[INKBruteForceGuard alloc] initWithStoragePath:path] what:@"legacy"];
 
     // Clean up
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];

@@ -2,10 +2,13 @@
 // signs for, in full, and only what it showed can be signed.
 #import <XCTest/XCTest.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #import "INKWallet.h"
 #import "INKUnsignedTxFixtures.h"
+#import "INKOutputFixtures.h"
 #import "INKBroadcastViewController.h"
 #import "INKReviewTransactionViewController.h"
+#import "INKScreenAwake.h"
 
 @interface INKWallet (ReviewTesting)
 + (NSDictionary *)unsignedTransactionDetailsForTxCount:(uint64_t)txCount
@@ -29,10 +32,37 @@ static NSString *INKWithoutSpaces(NSString *text) {
         [NSCharacterSet whitespaceAndNewlineCharacterSet]] componentsJoinedByString:@""];
 }
 
+@interface INKReviewTransactionViewController (RepeatTesting)
+@property (nonatomic, assign) INKEarlierPayment earlierPayment;
+@end
+
+static NSString *const kRepeatWarning =
+    @"You have already signed this amount to this address. If that one was sent, this pays again.";
+static NSString *const kSameAddressNote =
+    @"You have already signed a payment of another amount to this address. Both can be sent.";
+
+/// Reads a transaction, but fails to sign it.
+@interface INKWalletThatDoesNotSign : INKWallet
+@property (atomic, copy) NSString *reason;
+@end
+@implementation INKWalletThatDoesNotSign
+- (NSString *)signLoadedUnsignedTransactionShownAs:(NSDictionary *)details {
+    [self discardUnsignedTransaction:details];
+    return nil;
+}
+- (NSString *)lastSignError { return self.reason; }
+@end
+
 @interface INKReviewTransactionTests : XCTestCase
 @end
 
 @implementation INKReviewTransactionTests
+
+- (void)setUp {
+    [super setUp];
+    // Another test may have left a screen that keeps the phone awake.
+    [INKScreenAwake stopAll];
+}
 
 #pragma mark - Helpers
 
@@ -62,10 +92,15 @@ static NSString *INKWithoutSpaces(NSString *text) {
 
 /// The screen at the iPhone 4's size, showing `details`.
 - (INKReviewTransactionViewController *)screenShowing:(NSDictionary *)details {
+    return [self screenShowing:details after:INKEarlierPaymentNone];
+}
+
+- (INKReviewTransactionViewController *)screenShowing:(NSDictionary *)details after:(INKEarlierPayment)earlier {
     INKReviewTransactionViewController *vc = [[INKReviewTransactionViewController alloc] init];
     vc.urPayload = kINKNoIdTxUR;
     vc.view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
     [vc viewDidLoad];
+    vc.earlierPayment = earlier;
     [vc displayTransactionInfo:details];
     return vc;
 }
@@ -245,13 +280,36 @@ static NSString *INKWithoutSpaces(NSString *text) {
 
 #pragma mark - Layout
 
+/// iOS 7's system font is Helvetica Neue, which is wider than today's.
+- (void)useTheFontsOfIOS7 {
+    NSDictionary *fonts = @{@"systemFontOfSize:": @"HelveticaNeue", @"boldSystemFontOfSize:": @"HelveticaNeue-Medium"};
+    for (NSString *name in fonts) {
+        NSString *font = fonts[name];
+        Method method = class_getClassMethod([UIFont class], NSSelectorFromString(name));
+        IMP original = method_setImplementation(method, imp_implementationWithBlock(^(__unused id me, CGFloat size) {
+            return [UIFont fontWithName:font size:size];
+        }));
+        [self addTeardownBlock:^{ method_setImplementation(method, original); }];
+    }
+}
+
 - (void)testEverythingFitsAboveTheButtonsOnAnIPhone4 {
+    NSArray *all = @[@(INKEarlierPaymentNone), @(INKEarlierPaymentToSameAddress), @(INKEarlierPaymentOfSameAmount)];
+    for (NSNumber *earlier in all) [self checkThatEverythingFitsAfter:earlier.integerValue];
+    [self useTheFontsOfIOS7];
+    for (NSNumber *earlier in all) [self checkThatEverythingFitsAfter:earlier.integerValue];
+}
+
+- (void)checkThatEverythingFitsAfter:(INKEarlierPayment)earlier {
     for (NSString *address in @[kINKFixtureRecipient, kSubaddress, kIntegratedAddress]) {
         for (NSString *paymentId in @[@"", kINKFixtureShortId, kINKFixtureLongId]) {
             if (address == kSubaddress && paymentId == kINKFixtureShortId) continue;  // refused
             NSDictionary *details = [self detailsFor:address paymentId:paymentId amount:kLargestAmount];
-            INKReviewTransactionViewController *vc = [self screenShowing:details];
+            INKReviewTransactionViewController *vc = [self screenShowing:details after:earlier];
             NSArray *views = [self visibleViewsIn:vc];
+            XCTAssertEqual([self screen:vc shows:kRepeatWarning], earlier == INKEarlierPaymentOfSameAmount);
+            XCTAssertEqual([self screen:vc shows:kSameAddressNote], earlier == INKEarlierPaymentToSameAddress);
+            XCTAssertTrue([self button:@"Sign & Seal" in:vc].enabled, @"An honest repeat takes no more taps");
             XCTAssertNotNil([self labelIn:vc with:address]);
             XCTAssertTrue(paymentId.length == 0 || [self labelIn:vc with:paymentId]);
             XCTAssertTrue([self screen:vc shows:@"18446744.073709551615 XMR"]);
@@ -308,6 +366,8 @@ static NSString *INKWithoutSpaces(NSString *text) {
         kINKNoTxUR: @"Empty transaction QR",
         @"not a UR": @"Not an unsigned transaction QR",
         kINKTwoRecipientsTxUR: @"Transactions with several recipients are not supported",
+        kINKTxWithChangeTo0_7UR: @"The change would not go to the main address of one of the wallet's first 50 accounts. "
+            @"A wallet restored from the 25 words might not find it.",
         @"ur:xmr-txunsigned/not-valid-data": [NSNull null],  // monero_c's own words
     };
     for (NSString *ur in reasons) {
@@ -317,6 +377,8 @@ static NSString *INKWithoutSpaces(NSString *text) {
         NSString *reason = reasons[ur] == [NSNull null] ? wallet.lastSignError : reasons[ur];
         XCTAssertTrue(reason.length > 0);
         XCTAssertTrue([self screen:vc shows:reason], @"%@: %@", ur, [self visibleTextIn:vc]);
+        UILabel *message = [vc valueForKey:@"messageLabel"];
+        XCTAssertLessThanOrEqual([message sizeThatFits:CGSizeMake(300, CGFLOAT_MAX)].height, 416 - 122 - 20.0, @"%@", reason);
         XCTAssertFalse([self button:@"Sign & Seal" in:vc].enabled);
         XCTAssertFalse([self screen:vc shows:@"XMR"]);
         XCTAssertNil([self labelIn:vc with:kINKFixtureRecipient]);
@@ -365,6 +427,23 @@ static NSString *INKWithoutSpaces(NSString *text) {
     [wallet close];
 }
 
+- (void)testScanningAgainIsAdvisedOnlyWhereItCanHelp {
+    NSString *restart = @"The wallet could not prepare its addresses. Restart Inkan and unlock it again.";
+    for (NSString *reason in @[restart, @"Failed to sign transaction"]) {
+        INKWalletThatDoesNotSign *wallet = [[INKWalletThatDoesNotSign alloc] initFromMnemonic:kINKFixtureSeed password:@""];
+        wallet.reason = reason;
+        INKReviewTransactionViewController *vc = [self openScreenFor:kINKSignableTxUR wallet:wallet in:NULL];
+        XCTAssertTrue([self waitUntil:^BOOL{ return [self button:@"Sign & Seal" in:vc].enabled; }]);
+        XCTAssertTrue([UIApplication sharedApplication].idleTimerDisabled, @"The user is comparing");
+        [self tapSignIn:vc];
+        XCTAssertTrue([self waitUntil:^BOOL{ return [self screen:vc shows:@"The transaction was not signed."]; }]);
+        XCTAssertTrue([self screen:vc shows:reason], @"%@", [self visibleTextIn:vc]);
+        XCTAssertEqual([self screen:vc shows:@"To try again, scan it again."], reason != restart, @"%@", [self visibleTextIn:vc]);
+        XCTAssertFalse([UIApplication sharedApplication].idleTimerDisabled, @"Nothing is left to compare");
+        [wallet close];
+    }
+}
+
 // Inkan forgets the outputs when it is locked, and Cake Wallet leaves out of a
 // transaction those it has key images of.
 - (void)testSigningWithoutTheOutputsSaysHowToScanThem {
@@ -395,6 +474,78 @@ static NSString *INKWithoutSpaces(NSString *text) {
         return [nav.topViewController isKindOfClass:[INKBroadcastViewController class]];
     }], @"%@", wallet.lastSignError);
     [wallet close];
+}
+
+#pragma mark - The same payment again
+
+// The first transaction stays valid. If the hot wallet says that sending it failed, and
+// then sends both, the recipient is paid twice.
+- (void)testAPaymentLikeOneSignedSinceTheUnlockIsPointedOut {
+    INKWallet *wallet = [self wallet];
+    UINavigationController *nav = nil;
+    // Another transaction, with a payment ID, but the same recipient and amount.
+    NSArray *urs = @[kINKNoIdTxUR, kINKShortIdTxUR, kINKNoIdTxUR];
+    for (NSUInteger i = 0; i < urs.count; i++) {
+        INKReviewTransactionViewController *vc = [self openScreenFor:urs[i] wallet:wallet in:&nav];
+        XCTAssertTrue([self waitUntil:^BOOL{ return [self button:@"Sign & Seal" in:vc].enabled; }]);
+        XCTAssertEqual([self screen:vc shows:kRepeatWarning], i > 0, @"%lu", (unsigned long)i);
+        [self tapSignIn:vc];
+        XCTAssertTrue([self waitUntil:^BOOL{
+            return [nav.topViewController isKindOfClass:[INKBroadcastViewController class]];
+        }], @"%@", wallet.lastSignError);
+    }
+    [wallet close];
+    wallet = [self wallet];
+    INKReviewTransactionViewController *vc = [self openScreenFor:kINKNoIdTxUR wallet:wallet in:&nav];
+    XCTAssertTrue([self waitUntil:^BOOL{ return [self button:@"Sign & Seal" in:vc].enabled; }]);
+    XCTAssertFalse([self screen:vc shows:kRepeatWarning], @"Nothing is remembered longer than the wallet is open");
+    [wallet close];
+}
+
+// A dishonest hot wallet can ask for the same payment again with an amount that differs
+// by next to nothing.
+- (void)testAnotherAmountToAnAddressPaidSinceTheUnlockIsPointedOut {
+    INKWallet *wallet = [self wallet];
+    XCTAssertNotNil([wallet signLoadedUnsignedTransactionShownAs:[wallet parseUnsignedTransactionUR:kINKNoIdTxUR]]);
+    // No two transactions of the fixtures have the same recipient and another amount.
+    SEL selector = NSSelectorFromString(@"checkedDetailsOfUnsignedTx:");
+    Method method = class_getInstanceMethod([INKWallet class], selector);
+    NSDictionary *(*original)(id, SEL, void *) = (NSDictionary *(*)(id, SEL, void *))method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^NSDictionary *(id me, void *tx) {
+        NSMutableDictionary *details = [original(me, selector, tx) mutableCopy];
+        details[@"amount"] = @"900000000001";
+        return details;
+    }));
+    [self addTeardownBlock:^{ method_setImplementation(method, (IMP)original); }];
+    INKReviewTransactionViewController *vc = [self openScreenFor:kINKNoIdTxUR wallet:wallet in:NULL];
+    XCTAssertTrue([self waitUntil:^BOOL{ return [self button:@"Sign & Seal" in:vc].enabled; }]);
+    XCTAssertTrue([self screen:vc shows:kSameAddressNote], @"%@", [self visibleTextIn:vc]);
+    XCTAssertFalse([self screen:vc shows:kRepeatWarning]);
+    XCTAssertTrue([self screen:vc shows:@"0.900000000001 XMR"], @"Precondition");
+    [wallet close];
+}
+
+- (void)testOnlySignedPaymentsToTheSameRecipientCount {
+    INKWallet *wallet = [self wallet];
+    NSDictionary *details = [wallet parseUnsignedTransactionUR:kINKUnsignableTxUR];
+    XCTAssertNil([wallet signLoadedUnsignedTransactionShownAs:details]);
+    XCTAssertEqual([wallet earlierPaymentLike:details], INKEarlierPaymentNone, @"It was not signed");
+    details = [wallet parseUnsignedTransactionUR:kINKNoIdTxUR];
+    XCTAssertEqual([wallet earlierPaymentLike:details], INKEarlierPaymentNone, @"Only shown so far");
+    XCTAssertNotNil([wallet signLoadedUnsignedTransactionShownAs:details]);
+    XCTAssertEqual([wallet earlierPaymentLike:details], INKEarlierPaymentOfSameAmount);
+    NSDictionary *expected = @{
+        @"fee": @(INKEarlierPaymentOfSameAmount), @"paymentId": @(INKEarlierPaymentOfSameAmount),
+        @"amount": @(INKEarlierPaymentToSameAddress), @"recipientAddress": @(INKEarlierPaymentNone),
+    };
+    for (NSString *key in expected) {
+        NSMutableDictionary *other = [details mutableCopy];
+        other[key] = @"1";
+        XCTAssertEqual([wallet earlierPaymentLike:other], [expected[key] integerValue], @"%@", key);
+    }
+    XCTAssertEqual([wallet earlierPaymentLike:nil], INKEarlierPaymentNone);
+    [wallet requestClose];
+    XCTAssertEqual([wallet earlierPaymentLike:details], INKEarlierPaymentNone);
 }
 
 #pragma mark - What is shown is what is signed

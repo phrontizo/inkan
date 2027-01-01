@@ -18,7 +18,7 @@
 @implementation INKExportViewKeyViewController
 
 - (void)dealloc {
-    INKZeroString(self.mnemonic);
+    INKZeroString(_mnemonic); // of a screen that was never shown
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -29,8 +29,6 @@
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [INKScreenAwake stopFor:self];
-    INKZeroString(self.mnemonic);
-    self.mnemonic = nil;
 }
 
 - (void)viewDidLoad {
@@ -64,10 +62,13 @@
 
     // Both ways need a big stack, and may have to wait for another operation.
     // The app delegate closes the live wallet in the background, but not this new one.
+    // That thread alone has the seed: this screen may be left before it is used.
     NSThread *thread = self.wallet
         ? [[NSThread alloc] initWithTarget:self selector:@selector(extractKeysFromWalletOnThread) object:nil]
         : [[NSThread alloc] initWithTarget:self selector:@selector(deriveKeysOnThread:)
-                                    object:[INKBackgroundTime beginIn:[UIApplication sharedApplication]]];
+                                    object:@[[INKBackgroundTime beginIn:[UIApplication sharedApplication]],
+                                             self.mnemonic ?: [NSMutableString string]]];
+    self.mnemonic = nil;
     thread.stackSize = 4 * 1024 * 1024;
     [thread start];
 }
@@ -78,10 +79,14 @@
     }
 }
 
-/// `giveTimeBack` is called once the wallet is closed.
-- (void)deriveKeysOnThread:(void (^)(void))giveTimeBack {
+/// `params` holds a block to be called once the wallet is closed, and the seed,
+/// which is overwritten.
+- (void)deriveKeysOnThread:(NSArray *)params {
     @autoreleasepool {
-        INKWallet *wallet = [[INKWallet alloc] initFromMnemonic:self.mnemonic password:@""];
+        void (^giveTimeBack)(void) = params[0];
+        NSMutableString *mnemonic = params[1];
+        INKWallet *wallet = [[INKWallet alloc] initFromMnemonic:mnemonic password:@""];
+        INKZeroString(mnemonic);
         [self showKeysOf:wallet];
         [wallet close];
         giveTimeBack();
@@ -89,10 +94,11 @@
 }
 
 /// Reads the keys on the calling thread and shows the result on the main one.
-/// The view key is erased as soon as the QR code has been drawn.
+/// What the app has of the view key is erased as soon as the QR code has been drawn. The
+/// picture holds it as long as the screen lives.
 - (void)showKeysOf:(INKWallet *)wallet {
     NSString *address = wallet.primaryAddress;
-    NSMutableString *viewKey = [wallet.secretViewKey mutableCopy];
+    NSMutableString *viewKey = wallet.secretViewKey;
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.spinner stopAnimating];
         [self.spinner removeFromSuperview];
@@ -171,14 +177,11 @@
         @"privateViewKey": viewKey,
         @"restoreHeight": @(self.restoreHeight)
     };
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload
-                                                       options:NSJSONWritingPrettyPrinted
-                                                         error:nil];
-    NSString *qrContent = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    NSMutableData *json = INKJSONWithSecrets(payload, @[@"privateViewKey"], NSJSONWritingPrettyPrinted);
 
     // QR code — 160pt to fit on iPhone 4 with room for button
     CGFloat qrSize = 160.0;
-    UIImage *qrImage = [self sharpQRImageForString:qrContent size:qrSize * 2];
+    UIImage *qrImage = [self sharpQRImageForSecret:json size:qrSize * 2];
     UIImageView *qrView = [[UIImageView alloc] initWithImage:qrImage];
     qrView.frame = CGRectMake((width - qrSize) / 2.0, y, qrSize, qrSize);
     qrView.backgroundColor = [UIColor whiteColor];
@@ -237,8 +240,21 @@
     }
 }
 
-- (UIImage *)sharpQRImageForString:(NSString *)string size:(CGFloat)size {
-    NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
+/// Zeroes `secret`.
+- (UIImage *)sharpQRImageForSecret:(NSMutableData *)secret size:(CGFloat)size {
+    // The filter copies mutable data, and that copy could not be zeroed. This it keeps as
+    // it is, and it may outlive this method.
+    void *bytes = malloc(MAX(secret.length, (NSUInteger)1));
+    if (!bytes) return nil;
+    memcpy(bytes, secret.bytes, secret.length);
+    INKZeroBytes(secret.mutableBytes, secret.length);
+    NSData *data = [NSData dataWithBytesNoCopy:bytes length:secret.length freeWhenDone:YES];
+    UIImage *image = [self sharpQRImageForData:data size:size];
+    INKZeroBytes(bytes, data.length);
+    return image;
+}
+
+- (UIImage *)sharpQRImageForData:(NSData *)data size:(CGFloat)size {
     CIFilter *filter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
     [filter setValue:data forKey:@"inputMessage"];
     [filter setValue:@"M" forKey:@"inputCorrectionLevel"];

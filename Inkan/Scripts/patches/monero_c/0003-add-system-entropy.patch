@@ -1,0 +1,92 @@
+Add MONERO_addSystemEntropy(), which mixes 32 bytes from /dev/urandom into the state of
+Monero's random number generator.
+
+Every random number of Monero, seeds and the secrets of signatures among them, comes
+from one state of 200 bytes, seeded once when the program starts. A draw applies a
+permutation to it that anybody can undo. So whoever reads the state later, in a dump of
+the memory for example, can work out the numbers drawn before. After this call that takes
+the 32 bytes as well, and they are wiped.
+
+It cannot weaken the generator. The state goes through the same permutation as at a draw,
+and the bytes are then added to its first 32 with XOR. For any fixed bytes, even if they
+were known or all zero, each state still leads to a different one, so nothing that was
+unknown about it is lost. If the 32 bytes cannot be read, the state is not touched and the
+function returns false.
+
+monero_checksum.c is left as 0002 made it. Its hashes serve the Dart and TypeScript
+bindings, which this build does not use, and two patches must not change the same lines.
+
+Follows no upstream change. Keep it when the pin moves.
+
+diff --git a/monero_libwallet2_api_c/monero_libwallet2_api_c.exp b/monero_libwallet2_api_c/monero_libwallet2_api_c.exp
+index c84a760..7b59e0d 100644
+--- a/monero_libwallet2_api_c/monero_libwallet2_api_c.exp
++++ b/monero_libwallet2_api_c/monero_libwallet2_api_c.exp
+@@ -310,6 +310,7 @@ _MONERO_cw_WalletListener_isNewTransactionExist
+ _MONERO_cw_WalletListener_resetIsNewTransactionExist
+ _MONERO_cw_WalletListener_height
+ _MONERO_free
++_MONERO_addSystemEntropy
+ _MONERO_checksum_wallet2_api_c_h
+ _MONERO_checksum_wallet2_api_c_cpp
+ _MONERO_checksum_wallet2_api_c_exp
+diff --git a/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.cpp b/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.cpp
+index 0b2c9f3..dfb7ed4 100644
+--- a/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.cpp
++++ b/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.cpp
+@@ -6,6 +6,12 @@
+ #include <thread>
+ #include "../../../../monero/src/wallet/api/wallet2_api.h"
+ #include "monero_checksum.h"
++#include <cerrno>
++#include <fcntl.h>
++#include "../../../../monero/contrib/epee/include/memwipe.h"
++
++// from monero/src/crypto/crypto.h
++namespace crypto { void add_extra_entropy_thread_safe(const void *ptr, size_t bytes); }
+ 
+ #ifdef __cplusplus
+ extern "C"
+@@ -2518,6 +2524,26 @@ void MONERO_free(void* ptr) {
+     free(ptr);
+ }
+ 
++bool MONERO_addSystemEntropy() {
++    unsigned char bytes[32];
++    int fd;
++    do {
++        fd = open("/dev/urandom", O_RDONLY | O_NOCTTY | O_CLOEXEC);
++    } while (fd < 0 && errno == EINTR);
++    if (fd < 0) return false;
++    size_t filled = 0;
++    while (filled < sizeof(bytes)) {
++        const ssize_t count = read(fd, bytes + filled, sizeof(bytes) - filled);
++        if (count > 0) filled += count;
++        else if (count == 0 || errno != EINTR) break;
++    }
++    close(fd);
++    const bool complete = filled == sizeof(bytes);
++    if (complete) crypto::add_extra_entropy_thread_safe(bytes, sizeof(bytes));
++    memwipe(bytes, sizeof(bytes));
++    return complete;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.h b/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.h
+index d0080f9..609ddd0 100644
+--- a/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.h
++++ b/monero_libwallet2_api_c/src/main/cpp/monero_wallet2_api_c.h
+@@ -1046,6 +1046,11 @@ extern ADDAPI void MONERO_cw_WalletListener_resetIsNewTransactionExist(void* cw_
+ extern ADDAPI uint64_t MONERO_cw_WalletListener_height(void* cw_walletListener_ptr);
+ 
+ extern ADDAPI void MONERO_free(void* ptr);
++// Mixes 32 bytes from /dev/urandom into the state of Monero's random number generator, so that
++// whoever reads the state later cannot work out the numbers drawn before. The state cannot get
++// worse by it, whatever the bytes are. Returns false, with the state untouched, if the bytes
++// cannot be read.
++extern ADDAPI bool MONERO_addSystemEntropy();
+ 
+ extern ADDAPI const char* MONERO_checksum_wallet2_api_c_h();
+ extern ADDAPI const char* MONERO_checksum_wallet2_api_c_cpp();

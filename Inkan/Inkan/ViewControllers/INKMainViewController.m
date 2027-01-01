@@ -65,6 +65,25 @@
     settingsBtn.frame = CGRectMake(margin, CGRectGetMaxY(frame) + buttonSpacingSecondary, usableW, buttonH);
     [settingsBtn addTarget:self action:@selector(settingsTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:settingsBtn];
+
+    if (self.attemptsBeforeUnlock > 0) {
+        UILabel *label = [[UILabel alloc] init];
+        label.text = [self textAboutEarlierAttempts];
+        label.font = [UIFont boldSystemFontOfSize:13.0];
+        label.textColor = [INKTheme dangerColor];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.numberOfLines = 0;
+        label.frame = CGRectMake(margin, CGRectGetMaxY(settingsBtn.frame) + 16.0, usableW, 68.0);
+        [self.view addSubview:label];
+    }
+}
+
+/// The unlock has just cleared the count, so nothing else tells the owner.
+- (NSString *)textAboutEarlierAttempts {
+    BOOL one = (self.attemptsBeforeUnlock == 1);
+    return [NSString stringWithFormat:@"%ld wrong or interrupted passphrase attempt%@ before this unlock. "
+        @"If %@ not yours, somebody has had this phone.",
+        (long)self.attemptsBeforeUnlock, one ? @"" : @"s", one ? @"it was" : @"they were"];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -76,6 +95,8 @@
     [super viewDidAppear:animated];
     // For the first import or transaction, which would have to wait for it.
     [self.wallet completeSubaddressTableInBackground];
+    if (self.attemptsWereShown) self.attemptsWereShown();
+    self.attemptsWereShown = nil;
 }
 
 - (void)showConnectOrSync {

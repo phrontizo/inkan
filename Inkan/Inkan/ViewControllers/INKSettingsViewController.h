@@ -13,4 +13,6 @@
 /// YES if the stored height could not be read. restoreHeight is then 0, and the
 /// pairing screen says that it is not the stored one.
 @property (nonatomic, assign) BOOL restoreHeightUnknown;
+/// YES while a passphrase is checked or a changed one is saved.
+@property (nonatomic, readonly) BOOL isWorking;
 @end

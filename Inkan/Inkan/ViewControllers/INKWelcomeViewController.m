@@ -4,6 +4,7 @@
 #import "INKImportMnemonicViewController.h"
 #import "../Theme/INKTheme.h"
 #import "../Logo/INKSealView.h"
+#import "../INKAppDelegate.h"
 
 @implementation INKWelcomeViewController
 
@@ -47,8 +48,24 @@
     titleLabel.frame = CGRectMake(0.0, CGRectGetMaxY(seal.frame) + 24.0, width, 44.0);
     [self.view addSubview:titleLabel];
 
+    // The app starts here once wallet.enc is gone, even if other files of the wallet
+    // could not be deleted. That comes in the place of the subtitle.
+    INKAppDelegate *appDelegate = (INKAppDelegate *)[[UIApplication sharedApplication] delegate];
+    BOOL unfinishedWipe = [appDelegate.walletStore wipeIsUnfinished];
+    if (unfinishedWipe) {
+        UILabel *warning = [[UILabel alloc] init];
+        warning.text = INKWipeFailedMessage;
+        warning.font = [UIFont boldSystemFontOfSize:13.0];
+        warning.textColor = [INKTheme dangerColor];
+        warning.textAlignment = NSTextAlignmentCenter;
+        warning.numberOfLines = 0;
+        warning.frame = CGRectMake(20.0, CGRectGetMaxY(titleLabel.frame) + 8.0, width - 40.0, 80.0);
+        [self.view addSubview:warning];
+    }
+
     // Subtitle
     UILabel *subtitleLabel = [[UILabel alloc] init];
+    subtitleLabel.hidden = unfinishedWipe;
     subtitleLabel.text = @"Air-gapped Monero signer";
     subtitleLabel.font = [INKTheme bodyFont];
     subtitleLabel.textColor = [INKTheme subtitleColor];

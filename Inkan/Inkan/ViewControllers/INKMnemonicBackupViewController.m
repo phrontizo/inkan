@@ -1,45 +1,62 @@
 // INKMnemonicBackupViewController.m
 #import "INKMnemonicBackupViewController.h"
 #import "INKExportViewKeyViewController.h"
+#import "../INKAppDelegate.h"
+#import "../Crypto/INKSeedWords.h"
 #import "../Theme/INKTheme.h"
 #import "../Utilities/INKScreenAwake.h"
-#import "../Storage/INKSecureStorage.h"
+#import "../Utilities/INKSecurityUtils.h"
+#import "../Utilities/INKSeedOnScreen.h"
 #import "../Storage/INKWalletStore.h"
 
 @interface INKMnemonicBackupViewController ()
-/// Backing buffer for the mnemonic — mutable so we can zero the bytes.
-@property (nonatomic, strong) NSMutableData *mnemonicData;
+@property (nonatomic, strong) NSMutableArray *wordLabels;
 @end
 
 @implementation INKMnemonicBackupViewController
 
-#pragma mark - Secure mnemonic accessors
-
-- (NSString *)mnemonic {
-    if (!_mnemonicData || _mnemonicData.length == 0) return nil;
-    return [[NSString alloc] initWithBytes:_mnemonicData.mutableBytes
-                                    length:_mnemonicData.length
-                                  encoding:NSUTF8StringEncoding];
-}
-
-- (void)setMnemonic:(NSString *)mnemonic {
-    // Zero any existing buffer first
-    [INKSecureStorage zeroData:_mnemonicData];
-    if (mnemonic) {
-        NSData *utf8 = [mnemonic dataUsingEncoding:NSUTF8StringEncoding];
-        _mnemonicData = [NSMutableData dataWithData:utf8];
-    } else {
-        _mnemonicData = nil;
+- (instancetype)initWithNibName:(NSString *)nib bundle:(NSBundle *)bundle {
+    self = [super initWithNibName:nib bundle:bundle];
+    if (self) {
+        _wordLabels = [NSMutableArray array];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(eraseWords)
+                                                     name:UIApplicationDidEnterBackgroundNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(eraseWords)
+                                                     name:INKAppWillLockNotification
+                                                   object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(didTakeScreenshot)
+                                                     name:UIApplicationUserDidTakeScreenshotNotification
+                                                   object:nil];
     }
+    return self;
 }
 
-/// Zero the backing buffer and set it to nil.
+- (void)didTakeScreenshot {
+    if (self.mnemonic.length > 0) [INKSeedOnScreen warnAboutScreenshot];
+}
+
+/// The app goes to the background or locks, and the unlock screen replaces this one. The
+/// backup stays unconfirmed, so after the unlock the user is told where the words are.
+- (void)eraseWords {
+    [self zeroMnemonic];
+    [self eraseWordLabels];
+}
+
+- (void)eraseWordLabels {
+    for (UILabel *label in self.wordLabels) [INKSeedOnScreen eraseLabel:label];
+}
+
 - (void)zeroMnemonic {
-    [INKSecureStorage zeroData:_mnemonicData];
-    _mnemonicData = nil;
+    INKZeroString(_mnemonic);
+    _mnemonic = nil;
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self zeroMnemonic];
 }
 
@@ -79,7 +96,7 @@
     y = CGRectGetMaxY(warningBox.frame) + 20.0;
 
     // Word grid — scrollable container
-    NSArray *words = [self wordsFromMnemonic];
+    NSArray *words = INKWordsOfSeed(self.mnemonic);
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
     // Leave 70pt for button below (50pt button + 20pt padding)
@@ -117,12 +134,14 @@
         // Word
         UILabel *wordLabel = [[UILabel alloc] init];
         wordLabel.text = words[i];
+        INKZeroString(words[i]); // the label has a copy
         wordLabel.font = [INKTheme monoFont];
         wordLabel.textColor = [INKTheme textColor];
         wordLabel.adjustsFontSizeToFitWidth = YES; // for more than 10 letters
         wordLabel.minimumScaleFactor = 10.0 / wordLabel.font.pointSize;
         wordLabel.frame = CGRectMake(cellX + 26.0, cellY, colW - 28.0, rowH);
         [scroll addSubview:wordLabel];
+        [self.wordLabels addObject:wordLabel];
 
         if (col == (NSInteger)colCount - 1 || i == (NSInteger)words.count - 1) {
             contentH = cellY + rowH;
@@ -141,14 +160,6 @@
     [self.view addSubview:doneBtn];
 }
 
-- (NSArray *)wordsFromMnemonic {
-    if (!self.mnemonic) return @[];
-    NSArray *all = [self.mnemonic componentsSeparatedByCharactersInSet:
-                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSPredicate *nonempty = [NSPredicate predicateWithFormat:@"length > 0"];
-    return [all filteredArrayUsingPredicate:nonempty];
-}
-
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [INKScreenAwake startFor:self];
@@ -160,15 +171,19 @@
     [self zeroMnemonic];
 }
 
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    [self eraseWordLabels]; // this screen may stay below the pairing screen
+}
+
 - (void)doneTapped {
+    if (self.mnemonic.length == 0) return; // erased: see eraseWords
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:INKBackupUnconfirmedKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     INKExportViewKeyViewController *vc = [[INKExportViewKeyViewController alloc] init];
     vc.mnemonic = self.mnemonic;
     vc.restoreHeight = self.restoreHeight;
-    // Zero our local copy immediately after handing off to the next VC.
-    // The next VC now owns its own copy of the mnemonic bytes.
-    [self zeroMnemonic];
+    self.mnemonic = nil; // now the next screen's
     [self.navigationController pushViewController:vc animated:YES];
 }
 

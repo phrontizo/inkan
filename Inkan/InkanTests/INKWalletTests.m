@@ -13,6 +13,7 @@
 #import "INKAppDelegate.h"
 #import "INKUnsignedTxFixtures.h"
 #import "INKOutputFixtures.h"
+#import "INKOldFormat.h"
 // monero_c's header declares its no-argument functions as f() rather than
 // f(void); silence -Wstrict-prototypes for that header alone.
 #pragma clang diagnostic push
@@ -140,6 +141,29 @@
     XCTAssertEqualObjects(wallet2.secretViewKey, viewKey1);
     [wallet1 close];
     [wallet2 close];
+}
+
+// The rest of what opening it takes is in INKWalletStoreTests.
+- (void)testTheWalletOfTheInstalledBuildIsTheSameInMonero {
+    INKWallet *wallet = [[INKWallet alloc] initFromMnemonic:kINKFileSeed password:@""];
+    XCTAssertEqualObjects(wallet.primaryAddress, kINKFileAddress);
+    XCTAssertEqualObjects(wallet.secretViewKey, kINKFileViewKey);
+    XCTAssertEqualObjects(wallet.secretSpendKey, kINKFileSpendKey);
+    [wallet close];
+}
+
+// Otherwise monero_c asks a daemon for the height of the chain when it makes a new
+// wallet. Only the empty address of that daemon kept it from connecting.
+- (void)testEveryWalletIsOffline {
+    INKWallet *created = [[INKWallet alloc] initNewWalletWithPassword:@""];
+    INKWallet *restored = [[INKWallet alloc] initFromMnemonic:kINKFixtureSeed password:@""];
+    INKWallet *fromKeys = [[INKWallet alloc] initFromKeys:restored.primaryAddress
+        viewKey:restored.secretViewKey spendKey:restored.secretSpendKey];
+    for (INKWallet *wallet in @[created, restored, fromKeys]) {
+        XCTAssertTrue(MONERO_Wallet_isOffline(wallet.walletPtr));
+        XCTAssertNil([wallet lastError]);
+        [wallet close];
+    }
 }
 
 // monero_c reads every string it is given, so NULL crashes it.
@@ -352,7 +376,7 @@
         NSString *inIt = [directory stringByAppendingPathComponent:@"wallet"];
         XCTAssertFalse(MONERO_Wallet_store(wallet.walletPtr, [inIt fileSystemRepresentation]));
         XCTAssertNotEqual(MONERO_Wallet_status(wallet.walletPtr), 0);
-        XCTAssertTrue([[wallet lastError] rangeOfString:@"without a file"].location != NSNotFound, @"%@", [wallet lastError]);
+        XCTAssertTrue([[wallet lastError] rangeOfString:@"without a file"].length > 0, @"%@", [wallet lastError]);
         XCTAssertFalse([files fileExistsAtPath:directory], @"Not even the directory is made");
 
         NSString *path = [self unusedPath];

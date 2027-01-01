@@ -2,6 +2,7 @@
 #import "INKUnlockViewController.h"
 #import "INKMainViewController.h"
 #import "INKWelcomeViewController.h"
+#import "INKImportMnemonicViewController.h"
 #import "../Crypto/INKWallet.h"
 #import "../Theme/INKTheme.h"
 #import "../Utilities/INKBackgroundTime.h"
@@ -35,6 +36,10 @@ static NSString *const kKeysComplete = @"keysComplete";
 static NSString *const kCachedAddress = @"cachedAddress";
 // The wallet file that was opened, encrypted.
 static NSString *const kWalletFile = @"walletFile";
+// How many earlier attempts the main screen is to show.
+static NSString *const kAttemptsBefore = @"attemptsBefore";
+
+static NSInteger const kWipeQuestionTag = 1;
 
 // Not about the passphrase, so anything else to say comes before it.
 static NSString *const kCannotKeepCountWarning =
@@ -44,6 +49,10 @@ static NSString *const kCannotKeepCountWarning =
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UITextField  *passphraseField;
 @property (nonatomic, strong) UIButton     *unlockButton;
+/// Only for a damaged wallet, once its passphrase has been entered.
+@property (nonatomic, strong) UIButton     *wipeButton;
+/// The question that the wipe button asks, until it is answered.
+@property (nonatomic, strong) UIAlertView  *wipeQuestion;
 @property (nonatomic, strong) UILabel      *countdownLabel;
 @property (nonatomic, strong) UILabel      *warningLabel;
 @property (nonatomic, strong) NSTimer      *countdownTimer;
@@ -147,7 +156,15 @@ static NSString *const kCannotKeepCountWarning =
                 forControlEvents:UIControlEventTouchUpInside];
     [self.scrollView addSubview:self.unlockButton];
 
-    self.scrollView.contentSize = CGSizeMake(width, CGRectGetMaxY(self.unlockButton.frame) + 20.0);
+    self.wipeButton = [INKTheme secondaryButtonWithTitle:@"Wipe and import again"];
+    self.wipeButton.frame = CGRectMake(margin, CGRectGetMaxY(self.unlockButton.frame) + 8.0, usableW, 44.0);
+    self.wipeButton.hidden = YES;
+    [self.wipeButton addTarget:self action:@selector(wipeTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.scrollView addSubview:self.wipeButton];
+
+    self.scrollView.contentSize = CGSizeMake(width, CGRectGetMaxY(self.wipeButton.frame) + 8.0);
+
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(didEnterBackground) name:UIApplicationDidEnterBackgroundNotification object:nil];
 
     // Keyboard notifications
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(keyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
@@ -300,7 +317,12 @@ static NSString *const kCannotKeepCountWarning =
 #pragma mark - Unlock action
 
 - (void)unlockTapped {
-    NSString *passphrase = self.passphraseField.text ?: @"";
+    // performUnlockWithPassphrase: and createWalletOnThread: erase this copy.
+    // Those that UIKit makes are out of reach.
+    NSMutableString *passphrase = [self.passphraseField.text mutableCopy];
+    // Nobody can have set an empty one, so it is no guess to be counted.
+    if (passphrase.length == 0) return;
+    self.wipeButton.hidden = YES;
 
     // Disable UI immediately and show spinner while PBKDF2 runs on background thread.
     // PBKDF2-SHA256 with 600K iterations takes 3-10s on the iPhone 4's A4 chip;
@@ -346,12 +368,13 @@ static NSString *const kCannotKeepCountWarning =
     @autoreleasepool {
         // The mnemonic is needed for the full wallet. Only the restore height
         // is needed from the cached keys, and the address to check whose it is.
-        NSString *mnemonic = nil;
+        NSMutableString *mnemonic = nil;
         NSDictionary *keys = nil;
         BOOL keysUnreadable = NO;
         NSData *walletFile = nil;
+        INKBruteForceGuard *guard = self.guard;
         INKPassphraseVerdict verdict = [self.walletStore checkPassphrase:passphrase
-                                                               countedBy:self.guard
+                                                               countedBy:guard
                                                                 mnemonic:&mnemonic
                                                                     keys:&keys
                                                           keysUnreadable:&keysUnreadable
@@ -359,7 +382,10 @@ static NSString *const kCannotKeepCountWarning =
         NSNumber *restoreHeight = keys[INKRestoreHeightKey];
         BOOL keysComplete = keys[@"address"] && keys[@"viewKey"] && keys[@"spendKey"];
         NSString *cachedAddress = keys[@"address"];
+        [INKWalletStore eraseKeys:keys];
         keys = nil;
+        NSInteger attemptsBefore = [guard attemptsNotShown];
+        if (verdict != INKPassphraseCorrect) INKZeroString(passphrase);
         void (^giveTimeBack)(void) = self.giveTimeBack ?: ^{};
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -376,6 +402,7 @@ static NSString *const kCannotKeepCountWarning =
                 threadParams[@"passphrase"] = passphrase;
                 if (restoreHeight) threadParams[INKRestoreHeightKey] = restoreHeight;
                 threadParams[kKeysUnreadable] = @(keysUnreadable);
+                threadParams[kAttemptsBefore] = @(attemptsBefore);
                 threadParams[kKeysComplete] = @(keysComplete);
                 if (cachedAddress) threadParams[kCachedAddress] = cachedAddress;
                 if (walletFile) threadParams[kWalletFile] = walletFile;
@@ -399,9 +426,15 @@ static NSString *const kCannotKeepCountWarning =
         return;
     }
 
+    // There may be no wallet file because a wipe could not be finished.
+    if (verdict == INKPassphraseNotChecked && [self triesTheWipeAgain]) return;
+
     // Not a wrong guess, so it has not been counted as one.
     if (verdict != INKPassphraseWrong) {
         [self showProblem:[INKWalletStore warningForVerdict:verdict]];
+        // Otherwise there would be no way on: Settings is behind the unlock. The
+        // passphrase was right, so nobody else is offered this.
+        self.wipeButton.hidden = (verdict != INKPassphraseCorrectButWalletDamaged);
         return;
     }
 
@@ -414,13 +447,31 @@ static NSString *const kCannotKeepCountWarning =
     [self showForm]; // stays disabled during a delay
 
     [self setWarningHeight:kWarningHeight];
+    NSString *wipeWarning = [self.guard wipeWarning];
     self.warningLabel.text = [NSString stringWithFormat:
-        @"Incorrect passphrase (%ld/%ld attempts)",
-        (long)[self.guard failedAttemptCount], (long)INKWipeThreshold];
+        @"Incorrect passphrase (%ld/%ld attempts)%@%@",
+        (long)[self.guard failedAttemptCount], (long)INKWipeThreshold,
+        wipeWarning ? @"\n" : @"", wipeWarning ?: @""];
     self.warningLabel.hidden = NO;
 
     [self shakeView:self.passphraseField];
     self.passphraseField.text = @"";
+}
+
+/// NO if there is no wipe to be finished.
+- (BOOL)triesTheWipeAgain {
+    if ([self.guard isUpToDate] && [self.guard shouldWipe]) {
+        [self performWipe];
+        return YES;
+    }
+    INKWalletStore *store = self.walletStore;
+    BOOL erased = NO;
+    @synchronized(store) { // the store's own lock: no new wallet may be saved in between
+        if (![store wipeIsUnfinished]) return NO;
+        erased = [self eraseWallet];
+    }
+    if (erased && self.navigationController) [self showWelcome];
+    return YES;
 }
 
 /// Brings the form back as the attempt counter has it.
@@ -432,13 +483,14 @@ static NSString *const kCannotKeepCountWarning =
 
 - (void)createWalletOnThread:(NSDictionary *)params {
     @autoreleasepool {
-        // mutableCopy ensures INKZeroString can overwrite the backing buffer.
-        // loadMnemonicWithPassphrase: and passphraseField.text both return
-        // immutable NSString; NSDictionary retains values as-is. Without
-        // mutableCopy here, INKZeroString would be a no-op on those immutable
-        // strings (issue 477).
+        // Copies that INKZeroString can certainly overwrite, whatever was passed
+        // (issue 477). performUnlockWithPassphrase: passes mutable strings, so
+        // that the originals can be erased here too.
         NSMutableString *mnemonic = [params[@"mnemonic"] mutableCopy];
         NSMutableString *passphrase = [params[@"passphrase"] mutableCopy];
+        INKZeroString(params[@"mnemonic"]);
+        INKZeroString(params[@"passphrase"]);
+        NSInteger attemptsBefore = [params[kAttemptsBefore] integerValue];
         // Absent when there was no key record to load; the height is then 0.
         uint64_t restoreHeight = [params[INKRestoreHeightKey] unsignedLongLongValue];
         BOOL keysUnreadable = [params[kKeysUnreadable] boolValue];
@@ -470,7 +522,7 @@ static NSString *const kCannotKeepCountWarning =
         }
 
         NSString *address = wallet.primaryAddress;
-        NSString *viewKey = wallet.secretViewKey;
+        NSMutableString *viewKey = wallet.secretViewKey;
 
         // A key record of another wallet, which files in the older format do
         // not show. Its height could hide funds. Before the save, which would
@@ -489,7 +541,7 @@ static NSString *const kCannotKeepCountWarning =
         INKWalletStore *store = self.walletStore;
         if (passphrase && address && viewKey && !keysUnreadable && (!keysComplete || [store needsSavingAgain])) {
             // Not under the lock of the store, as it can wait for monero_c.
-            NSString *spendKey = wallet.secretSpendKey;
+            NSMutableString *spendKey = wallet.secretSpendKey;
             @synchronized(store) { // the store's own lock
                 // Another screen may have saved or erased the wallet meanwhile,
                 // and changed the passphrase. What the key record was like at the
@@ -505,9 +557,11 @@ static NSString *const kCannotKeepCountWarning =
                          withPassphrase:passphrase];
                 }
             }
+            INKZeroString(spendKey);
         }
 
-        // Zero sensitive strings — mnemonic and passphrase must not linger in heap
+        // What monero_c and UIKit have copied is out of reach.
+        INKZeroString(viewKey);
         INKZeroString(mnemonic);
         INKZeroString(passphrase);
         mnemonic = nil;
@@ -535,6 +589,9 @@ static NSString *const kCannotKeepCountWarning =
             main.wallet = wallet;
             main.restoreHeight = restoreHeight;
             main.restoreHeightUnknown = keysUnreadable;
+            main.attemptsBeforeUnlock = attemptsBefore;
+            INKBruteForceGuard *guard = strongSelf.guard;
+            main.attemptsWereShown = ^{ [guard attemptsWereShown]; };
             [strongSelf.navigationController pushViewController:main animated:YES];
             [(INKAppDelegate *)[[UIApplication sharedApplication] delegate] askAboutUnconfirmedBackup];
             giveTimeBack();
@@ -549,33 +606,84 @@ static NSString *const kCannotKeepCountWarning =
     [self.loadingLabel removeFromSuperview];
 }
 
-- (void)performWipe {
+/// NO, with the reason on the screen, if a file of the wallet is still there. The
+/// counter then stays as it is.
+- (BOOL)eraseWallet {
     [self hideLoadingSpinner];
     self.scrollView.hidden = NO;
-    [self.walletStore wipe];
-    [self.guard reset];
     [self stopCountdown];
-    [[NSUserDefaults standardUserDefaults] setBool:NO forKey:INKCakeConnectedKey];
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:INKLastSyncedTimestampKey];
-    [[NSUserDefaults standardUserDefaults] removeObjectForKey:INKBackupUnconfirmedKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
+    self.countdownLabel.hidden = YES;
+    if (![self.walletStore wipe]) {
+        [self showProblem:INKWipeFailedMessage];
+        return NO;
+    }
+    [self.guard reset];
+    return YES;
+}
 
+/// After too many wrong passphrases. If it fails, the next passphrase entered, or
+/// the next unlock screen, tries again: see INKAttemptWipeDue.
+- (void)performWipe {
     // If another screen has replaced this one, nothing keeps it until the alert
     // is dismissed (iOS 7 does not clear the delegate of an alert).
     BOOL gone = (self.navigationController == nil);
-    if (gone) [self showWelcome];
+    BOOL erased = [self eraseWallet];
+    if (!erased && !gone) return; // it is on the screen
+    if (erased && gone) [self showWelcome];
     UIAlertView *alert = [[UIAlertView alloc]
-        initWithTitle:@"Wallet Wiped"
-              message:@"Too many failed attempts. The wallet has been erased."
+        initWithTitle:erased ? @"Wallet Wiped" : @"Wallet Not Erased"
+              message:erased ? @"Too many failed attempts. The wallet has been erased." : INKWipeFailedMessage
              delegate:gone ? nil : self
     cancelButtonTitle:@"OK"
     otherButtonTitles:nil];
     [alert show];
 }
 
+#pragma mark - Wipe and import again
+
+- (void)wipeTapped {
+    UIAlertView *alert = [[UIAlertView alloc]
+        initWithTitle:@"Wipe and Import Again?"
+              message:@"This erases the wallet on this phone for good. Go on only if you have its 25 words on paper. "
+                      @"Without them the money is lost."
+             delegate:self
+    cancelButtonTitle:@"Cancel"
+    otherButtonTitles:@"Wipe", nil];
+    alert.tag = kWipeQuestionTag;
+    self.wipeQuestion = alert;
+    [alert show];
+}
+
+- (void)wipeAndImport {
+    if (![self eraseWallet]) {
+        self.wipeButton.hidden = NO;
+        return;
+    }
+    // Not from inside the callback of the alert.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UINavigationController *nav = self.navigationController;
+        [self showWelcome];
+        [nav pushViewController:[[INKImportMnemonicViewController alloc] init] animated:YES];
+    });
+}
+
+/// Another unlock screen replaces this one when the app comes back.
+- (void)didEnterBackground {
+    UIAlertView *alert = self.wipeQuestion;
+    self.wipeQuestion = nil;
+    alert.delegate = nil;
+    [alert dismissWithClickedButtonIndex:alert.cancelButtonIndex animated:NO];
+}
+
 - (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
-    (void)alertView; (void)buttonIndex;
-    [self showWelcome];
+    if (alertView.tag != kWipeQuestionTag) {
+        [self showWelcome];
+        return;
+    }
+    BOOL current = (alertView == self.wipeQuestion);
+    self.wipeQuestion = nil;
+    alertView.delegate = nil;
+    if (current && buttonIndex != alertView.cancelButtonIndex && self.navigationController) [self wipeAndImport];
 }
 
 - (void)showWelcome {
@@ -632,6 +740,7 @@ static NSString *const kCannotKeepCountWarning =
 
 - (void)dealloc {
     [self.countdownTimer invalidate];
+    _wipeQuestion.delegate = nil;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 

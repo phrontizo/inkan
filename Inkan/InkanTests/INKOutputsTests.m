@@ -6,9 +6,11 @@
 #import <XCTest/XCTest.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <malloc/malloc.h>
 #import "INKHeldWallet.h"
 #import "INKAppDelegate.h"
 #import "INKMainViewController.h"
+#import "INKImportOutputsViewController.h"
 #import "INKReviewTransactionViewController.h"
 #import "INKUnsignedTxFixtures.h"
 #import "INKOutputFixtures.h"
@@ -25,6 +27,10 @@
 + (void *)loadUnsignedTxUR:(NSString *)urString wallet:(void *)walletPtr;
 + (void)closeWallet:(void *)walletPtr manager:(void *)walletManagerPtr;
 @end
+
+/// The reason for refusing an output on a subaddress beyond the end of the table.
+static NSString *const kUnknownOutput =
+    @"Inkan does not recognise one of the outputs. Its subaddress may be too far beyond those used so far.";
 
 /// The steps in which the table was enlarged, by the number of accounts, "load"
 /// for each transaction loaded and "close" for each wallet closed, in order. Real
@@ -209,7 +215,8 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
 - (BOOL)signs:(NSString *)ur with:(INKWallet *)wallet {
     NSDictionary *details = [wallet parseUnsignedTransactionUR:ur];
     if (!details) return NO;
-    return [[wallet signLoadedUnsignedTransactionShownAs:details] rangeOfString:@"ur:xmr-txsigned/"].location != NSNotFound;
+    // Not .location: it is 0, and not NSNotFound, when there is no string at all.
+    return [[wallet signLoadedUnsignedTransactionShownAs:details] rangeOfString:@"ur:xmr-txsigned/"].length > 0;
 }
 
 #pragma mark - The table of subaddresses
@@ -219,22 +226,26 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
         INKWallet *wallet = [self wallet];
         XCTAssertTrue([wallet importOutputsUR:ur], @"%@", [wallet lastError]);
         XCTAssertEqualObjects([self outputsOf:wallet], [self goodOutputs]);
-        XCTAssertTrue([[wallet exportKeyImagesUR:130] rangeOfString:@"ur:xmr-keyimage/"].location != NSNotFound);
+        XCTAssertTrue([[wallet exportKeyImagesUR:130] rangeOfString:@"ur:xmr-keyimage/"].length > 0);
         [wallet close];
     }
 }
 
 - (void)testTheTableEndsWhereItAlwaysDid {
-    NSArray *accepted = @[kINKOutput0_200UR, kINKOutput3_7UR, kINKOutput50_0UR];
+    NSArray *accepted = @[kINKOutput0_200UR, kINKOutput3_7UR, kINKOutput3_200UR, kINKOutput50_0UR];
     for (NSString *ur in accepted) {
         INKWallet *wallet = [self wallet];
         XCTAssertTrue([wallet importOutputsUR:ur], @"%lu: %@", (unsigned long)[accepted indexOfObject:ur], [wallet lastError]);
         [wallet close];
     }
-    NSArray *refused = @[kINKOutput0_201UR, kINKOutput51_0UR];
+    // An account that has received nothing yet is no exception: monero_c used to
+    // accept any index there, and made every subaddress up to it.
+    NSArray *refused = @[kINKOutput0_201UR, kINKOutput3_201UR, kINKOutput51_0UR];
     for (NSString *ur in refused) {
         INKWallet *wallet = [self wallet];
         XCTAssertFalse([wallet importOutputsUR:ur], @"%lu", (unsigned long)[refused indexOfObject:ur]);
+        XCTAssertEqualObjects([wallet lastError], kUnknownOutput);
+        XCTAssertFalse([INKWallet scanningAgainMayHelpAfter:[wallet lastError]]);
         [wallet close];
     }
 }
@@ -245,13 +256,57 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
     [wallet close];
 
     wallet = [self wallet];
-    XCTAssertTrue([self signs:kINKTxWithChangeTo0_7UR with:wallet], @"Change to (0,7): %@", wallet.lastSignError);
-    [wallet close];
-
-    wallet = [self wallet];
     XCTAssertTrue([wallet importOutputsUR:kINKGoodOutputsUR]);
     XCTAssertTrue([self signs:kINKTxFrom3_7UR with:wallet], @"Output on (3,7): %@", wallet.lastSignError);
     [wallet close];
+}
+
+// The end of the table moves with what the wallet receives: 200 subaddresses beyond the
+// last one used. A payment that arrived there since the last import is therefore known
+// to be the wallet's, and the review screen can ask for the outputs.
+- (void)testAnImportEnlargesTheTable {
+    for (NSString *outputs in @[kINKGoodOutputsUR, kINKGoodOutputsOldFormatUR]) {
+        INKWallet *wallet = [self wallet];
+        XCTAssertFalse([self signs:kINKTxFrom0_300UR with:wallet]);
+        XCTAssertTrue([wallet.lastSignError rangeOfString:@"transaction was not constructed"].length > 0,
+            @"(0,300) is not in the table yet: %@", wallet.lastSignError);
+        XCTAssertTrue([wallet importOutputsUR:outputs], @"%@", [wallet lastError]);
+        XCTAssertFalse([self signs:kINKTxFrom0_300UR with:wallet]);
+        XCTAssertTrue([wallet.lastSignError rangeOfString:@"No record of output 3 "].length > 0, @"%@", wallet.lastSignError);
+        [wallet close];
+    }
+}
+
+#pragma mark - Where the change goes
+
+// Wallets send change to the main address of the account that pays, and a wallet
+// restored from its words looks at the first 50 accounts. The review screen does not
+// show the change, so nobody would notice if it went anywhere else.
+- (void)testChangeToTheMainAddressOfAnAccountIsSigned {
+    NSDictionary *accepted = @{ @"(1,0)": kINKTxWithChangeTo1_0UR, @"(49,0)": kINKTxWithChangeTo49_0UR };
+    for (NSString *where in accepted) {
+        INKWallet *wallet = [self wallet];
+        XCTAssertTrue([self signs:accepted[where] with:wallet], @"%@: %@", where, wallet.lastSignError);
+        [wallet close];
+    }
+}
+
+- (void)testChangeThatARestoredWalletMightNotFindIsRefused {
+    NSDictionary *refused = @{ @"(0,7)": kINKTxWithChangeTo0_7UR, @"(50,0)": kINKTxWithChangeTo50_0UR };
+    for (NSString *where in refused) {
+        // With an output on (50,0) the wallet knows both addresses as its own.
+        for (NSString *outputs in @[@"", kINKOutput50_0UR]) {
+            INKWallet *wallet = [self wallet];
+            if (outputs.length > 0) XCTAssertTrue([wallet importOutputsUR:outputs], @"%@", [wallet lastError]);
+            NSArray *before = [self stateOf:wallet];
+            XCTAssertNil([wallet parseUnsignedTransactionUR:refused[where]], @"%@", where);
+            XCTAssertEqualObjects(wallet.lastSignError, @"The change would not go to the main address of one of the "
+                @"wallet's first 50 accounts. A wallet restored from the 25 words might not find it.", @"%@", where);
+            XCTAssertEqualObjects([self stateOf:wallet], before);
+            XCTAssertTrue([self signs:kINKTxWithChangeTo1_0UR with:wallet], @"The next one is signed: %@", wallet.lastSignError);
+            [wallet close];
+        }
+    }
 }
 
 #pragma mark - The table is complete before it is used
@@ -313,7 +368,7 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
             for (int attempt = 1; attempt <= 2; attempt++) {
                 XCTAssertFalse(operation(wallet), @"%@, step %@", name, step);
                 NSString *error = [name isEqualToString:@"load"] ? wallet.lastSignError : [wallet lastError];
-                XCTAssertTrue([error rangeOfString:@"addresses"].location != NSNotFound, @"%@, step %@: %@", name, step, error);
+                XCTAssertTrue([error rangeOfString:@"addresses"].length > 0, @"%@, step %@: %@", name, step, error);
                 XCTAssertEqualObjects([[self stepsSinceLastCall] lastObject], step, @"%@: monero_c was not asked", name);
             }
             XCTAssertFalse(wallet.outputsImported);
@@ -342,7 +397,7 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
     [[wallet valueForKey:@"handle"] setValue:@49 forKey:@"accountsInTable"];
     sFailingStep = 50;
     XCTAssertNil([wallet signLoadedUnsignedTransactionShownAs:details]);
-    XCTAssertTrue([wallet.lastSignError rangeOfString:@"addresses"].location != NSNotFound, @"%@", wallet.lastSignError);
+    XCTAssertTrue([wallet.lastSignError rangeOfString:@"addresses"].length > 0, @"%@", wallet.lastSignError);
     XCTAssertEqualObjects([self stepsSinceLastCall], @[@50]);
     XCTAssertNil([wallet signLoadedUnsignedTransactionShownAs:details], @"It was dropped");
     XCTAssertEqualObjects(wallet.lastSignError, @"There is no transaction to sign");
@@ -460,8 +515,8 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
 }
 
 - (void)testTheTableIsTheSameHoweverMuchOfItWasMadeAheadOfNeed {
-    NSArray *accepted = @[kINKGoodOutputsUR, kINKOutput0_200UR, kINKOutput3_7UR, kINKOutput50_0UR];
-    NSArray *refused = @[kINKOutput0_201UR, kINKOutput51_0UR];
+    NSArray *accepted = @[kINKGoodOutputsUR, kINKOutput0_200UR, kINKOutput3_7UR, kINKOutput3_200UR, kINKOutput50_0UR];
+    NSArray *refused = @[kINKOutput0_201UR, kINKOutput3_201UR, kINKOutput51_0UR];
     for (NSNumber *ahead in @[@0, @25, @50]) {
         for (NSString *ur in [accepted arrayByAddingObjectsFromArray:refused]) {
             NSString *which = [NSString stringWithFormat:@"%@ accounts, code %lu", ahead,
@@ -531,7 +586,7 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
     XCTAssertTrue([self waitUntil:^BOOL{ return [INKWallet threadsWaitingForMonero] == 1; }]);
     XCTAssertTrue(letGo());
     XCTAssertTrue([self waitUntil:ended]);
-    XCTAssertTrue([signedUR rangeOfString:@"ur:xmr-txsigned/"].location != NSNotFound, @"%@", wallet.lastSignError);
+    XCTAssertTrue([signedUR rangeOfString:@"ur:xmr-txsigned/"].length > 0, @"%@", wallet.lastSignError);
     XCTAssertEqual([self stepsOfTheFill], 10);
     XCTAssertEqualObjects([self stepsSinceLastCall], [self stepsFrom:21]);
     [wallet close];
@@ -714,7 +769,7 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
     XCTAssertEqualObjects([self stepsSinceLastCall], [self stepsFrom:1 to:17]);
 
     XCTAssertFalse([wallet importOutputsUR:kINKGoodOutputsUR]);
-    XCTAssertTrue([[wallet lastError] rangeOfString:@"addresses"].location != NSNotFound, @"%@", [wallet lastError]);
+    XCTAssertTrue([[wallet lastError] rangeOfString:@"addresses"].length > 0, @"%@", [wallet lastError]);
     XCTAssertFalse(wallet.outputsImported);
     XCTAssertEqualObjects([self stepsSinceLastCall], @[@17]);
     sFailingStep = 0;
@@ -833,8 +888,7 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
         XCTAssertEqual(before.count, 1, @"One account and no outputs");
         for (int attempt = 1; attempt <= 3; attempt++) {
             XCTAssertFalse([wallet importOutputsUR:bad[where]], @"Bad output %@, attempt %d", where, attempt);
-            XCTAssertTrue([[wallet lastError] rangeOfString:@"Failed to generate key image"].location != NSNotFound,
-                @"Bad output %@, attempt %d: %@", where, attempt, [wallet lastError]);
+            XCTAssertEqualObjects([wallet lastError], kUnknownOutput, @"Bad output %@, attempt %d", where, attempt);
             XCTAssertFalse(wallet.outputsImported);
             XCTAssertEqualObjects([self stateOf:wallet], before, @"Bad output %@, attempt %d", where, attempt);
         }
@@ -864,8 +918,7 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
         NSArray *before = [self stateOf:wallet];
         for (int attempt = 1; attempt <= 3; attempt++) {
             XCTAssertFalse([wallet importOutputsUR:bad[where]], @"Bad output %@, attempt %d", where, attempt);
-            XCTAssertTrue([[wallet lastError] rangeOfString:@"Failed to generate key image"].location != NSNotFound,
-                @"Bad output %@, attempt %d: %@", where, attempt, [wallet lastError]);
+            XCTAssertEqualObjects([wallet lastError], kUnknownOutput, @"Bad output %@, attempt %d", where, attempt);
             XCTAssertEqualObjects([self stateOf:wallet], before, @"Bad output %@, attempt %d", where, attempt);
         }
         XCTAssertTrue([self signs:kINKTxFrom3_7UR with:wallet], @"Bad output %@: %@", where, wallet.lastSignError);
@@ -876,6 +929,142 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
     }
 }
 
+#pragma mark - How much one import may ask for
+
+- (NSUInteger)subaddressesIn:(INKWallet *)wallet {
+    NSUInteger count = 0;
+    size_t accounts = MONERO_Wallet_numSubaddressAccounts(wallet.walletPtr);
+    for (uint32_t i = 0; i < accounts; i++) count += MONERO_Wallet_numSubaddresses(wallet.walletPtr, i);
+    return count;
+}
+
+// An import cannot be interrupted, and each new subaddress takes the phone about a
+// thousandth of a second.
+- (void)testAnImportAddsNoMoreThan40000Subaddresses {
+    NSString *tooMany = @"The outputs need more new subaddresses than Inkan can prepare at once.";
+    NSDictionary *codes = @{ kINK40000SubaddressesUR: kINK40001SubaddressesUR,
+                             kINK40000SubaddressesOldFormatUR: kINK40001SubaddressesOldFormatUR };
+    for (NSString *enough in codes) {
+        INKWallet *wallet = [self wallet];
+        NSArray *before = [self stateOf:wallet];
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            XCTAssertFalse([wallet importOutputsUR:codes[enough]], @"Attempt %d", attempt);
+            XCTAssertEqualObjects([wallet lastError], tooMany);
+            XCTAssertFalse(wallet.outputsImported);
+            XCTAssertEqualObjects([self stateOf:wallet], before);
+        }
+        XCTAssertTrue([wallet importOutputsUR:enough], @"%@", [wallet lastError]);
+        XCTAssertEqual([self subaddressesIn:wallet], 201, @"One for each account that is used or before one that is");
+        XCTAssertEqual([self outputsOf:wallet].count, 5);
+        // The limit is for each import, and the other code now asks for one more only.
+        XCTAssertTrue([wallet importOutputsUR:codes[enough]], @"%@", [wallet lastError]);
+        XCTAssertEqual([self subaddressesIn:wallet], 202);
+        [wallet close];
+    }
+}
+
+- (void)testATransactionCannotAskForMoreEither {
+    INKWallet *wallet = [self wallet];
+    NSArray *before = [self stateOf:wallet];
+    NSDictionary *details = [wallet parseUnsignedTransactionUR:kINKTxWith40001SubaddressesUR];
+    XCTAssertNotNil(details, @"%@", wallet.lastSignError);
+    XCTAssertNil([wallet signLoadedUnsignedTransactionShownAs:details]);
+    XCTAssertEqualObjects(wallet.lastSignError, @"The outputs need more new subaddresses than Inkan can prepare at once.");
+    XCTAssertEqualObjects([self stateOf:wallet], before);
+    XCTAssertTrue([self signs:kINKTxFrom0_150UR with:wallet], @"%@", wallet.lastSignError);
+    [wallet close];
+}
+
+- (void)testAWalletThatUsesEveryAccountAndSubaddressIsImported {
+    INKWallet *wallet = [self wallet];
+    XCTAssertTrue([wallet importOutputsUR:kINKEveryAccountUsedUR], @"%@", [wallet lastError]);
+    NSArray *outputs = [self outputsOf:wallet];
+    XCTAssertEqual(outputs.count, 50);
+    XCTAssertTrue([outputs.lastObject hasPrefix:@"(49,199) "] && [outputs.lastObject hasSuffix:@" known unspent"], @"%@", outputs.lastObject);
+    XCTAssertEqual([self subaddressesIn:wallet], 50 * 200);
+    XCTAssertEqual(MONERO_Wallet_numSubaddresses(wallet.walletPtr, 3), 200);
+    [wallet close];
+}
+
+// monero_c keeps an empty output for each one before the wallet's own in the same
+// transaction: 48 bytes each on the phone.
+- (void)testAnImportStandsForNoMoreThanAMillionOtherOutputs {
+    INKWallet *wallet = [self wallet];
+    NSArray *before = [self stateOf:wallet];
+    XCTAssertFalse([wallet importOutputsUR:kINK1000001PlaceholdersUR]);
+    XCTAssertEqualObjects([wallet lastError], @"The outputs would need too much of the phone's memory.");
+    XCTAssertEqualObjects([self stateOf:wallet], before);
+    XCTAssertTrue([wallet importOutputsUR:kINK1000000PlaceholdersUR], @"%@", [wallet lastError]);
+    XCTAssertEqual([self outputsOf:wallet].count, 16);
+    [wallet close];
+}
+
+// The limit was chosen for what one empty output takes. A vector that has grown keeps
+// room for as many again.
+- (void)testAnImportKeepsNoMoreThanTheOutputsItStandsFor {
+    size_t (^inUse)(void) = ^size_t{
+        malloc_statistics_t statistics;
+        malloc_zone_statistics(NULL, &statistics);
+        return statistics.size_in_use;
+    };
+    INKWallet *wallet = [self wallet];
+    XCTAssertTrue([wallet importOutputsUR:kINKGoodOutputsUR], @"%@", [wallet lastError]);
+    size_t before = inUse();
+    for (int import = 1; import <= 2; import++) {
+        XCTAssertTrue([wallet importOutputsUR:kINK1000000PlaceholdersUR], @"%@", [wallet lastError]);
+        long growth = (long)inUse() - (long)before;
+        // 64 bytes each here, 48 on the phone. The rest of the app may have freed a
+        // little meanwhile.
+        XCTAssertGreaterThan(growth, 1000000L * 63);
+        XCTAssertLessThan(growth, 1000000L * 70, @"Import %d", import);
+    }
+    [wallet close];
+}
+
+#pragma mark - Contents that cannot be read
+
+- (void)testOutputsInAnUnknownFormatAreNotCalledImported {
+    INKWallet *wallet = [self wallet];
+    for (NSString *outputs in @[@"", kINKGoodOutputsUR]) {
+        if (outputs.length > 0) XCTAssertTrue([wallet importOutputsUR:outputs]);
+        NSArray *before = [self stateOf:wallet];
+        XCTAssertFalse([wallet importOutputsUR:kINKUnknownFormatUR]);
+        XCTAssertEqualObjects([wallet lastError], @"The outputs are in a format that Inkan does not know. "
+            @"Cake Wallet may be newer than this version of Inkan.");
+        XCTAssertEqual(wallet.outputsImported, outputs.length > 0);
+        XCTAssertEqualObjects([self stateOf:wallet], before);
+    }
+    [wallet close];
+}
+
+- (void)testAWalletThatHasReceivedNothingIsImported {
+    INKWallet *wallet = [self wallet];
+    XCTAssertTrue([wallet importOutputsUR:kINKNoOutputsUR], @"%@", [wallet lastError]);
+    XCTAssertTrue(wallet.outputsImported);
+    XCTAssertEqualObjects([self outputsOf:wallet], @[]);
+    [wallet close];
+}
+
+// Any choice but Outputs (all) leaves out what the hot wallet has key images for. When it
+// has them all, the list is empty, and a wallet that was just unlocked learns nothing.
+- (void)testAnEmptyListThatLeavesOutputsOutIsNotCalledImported {
+    INKWallet *wallet = [self wallet];
+    NSArray *before = [self stateOf:wallet];
+    XCTAssertFalse([wallet importOutputsUR:kINKNothingNewUR]);
+    XCTAssertEqualObjects([INKImportOutputsViewController messageForImportError:[wallet lastError]],
+        @"In Cake Wallet, choose Outputs (all), then scan again.", @"%@", [wallet lastError]);
+    XCTAssertFalse(wallet.outputsImported);
+    XCTAssertEqualObjects([self stateOf:wallet], before);
+
+    // With all three outputs the wallet lacks nothing, and there is nothing to refuse.
+    XCTAssertTrue([wallet importOutputsUR:kINKGoodOutputsUR], @"%@", [wallet lastError]);
+    XCTAssertTrue([wallet importOutputsUR:kINKNothingNewUR], @"%@", [wallet lastError]);
+    XCTAssertEqualObjects([self outputsOf:wallet], [self goodOutputs]);
+    [wallet close];
+}
+
+#pragma mark - Outputs in a transaction's code
+
 // A transaction's QR code can bring outputs too. Signing imports them.
 - (void)testATransactionWithABadOutputIsNeverSigned {
     for (NSString *ur in @[kINKTxWithBadOutputsUR, kINKTxWithKnownBadOutputsUR]) {
@@ -885,8 +1074,7 @@ static BOOL INKWaitAtMost(int64_t seconds, dispatch_semaphore_t semaphore) {
             NSDictionary *details = [wallet parseUnsignedTransactionUR:ur];
             XCTAssertNotNil(details, @"%@", wallet.lastSignError);
             XCTAssertNil([wallet signLoadedUnsignedTransactionShownAs:details], @"Attempt %d", attempt);
-            XCTAssertTrue([wallet.lastSignError rangeOfString:@"Failed to generate key image"].location != NSNotFound,
-                @"Attempt %d: %@", attempt, wallet.lastSignError);
+            XCTAssertEqualObjects(wallet.lastSignError, kUnknownOutput, @"Attempt %d", attempt);
             XCTAssertEqualObjects([self stateOf:wallet], before, @"Attempt %d", attempt);
         }
         XCTAssertTrue([wallet importOutputsUR:kINKGoodOutputsUR], @"%@", [wallet lastError]);

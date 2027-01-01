@@ -193,7 +193,7 @@ A mismatch is suspicious when nobody rebuilt the libraries. Find out why before 
 
 ### The release workflow
 
-`.github/workflows/release.yml` runs in the public repository only. It has not run yet. A tag `vX.Y` that matches `CFBundleShortVersionString` starts it, or somebody by hand on `main`. Started by hand, it does everything but the release.
+`.github/workflows/release.yml` runs in the public repository only. A run by hand on 1 January 2027 gave two equal builds and the hashes that are committed. It has not made a release yet, so the release job has never run. A tag `vX.Y` that matches `CFBundleShortVersionString` starts it, or somebody by hand on `main`. Started by hand, it does everything but the release.
 
 1. **check** refuses any other start. It also refuses a tag while there is no `Inkan/Libraries/archives-on-github.sha256`.
 2. **build-1** and **build-2**, from nothing, at the same time on separate Macs. They are two jobs with one definition (a YAML anchor and its alias), so they cannot drift apart. Nothing is restored from an earlier run, because SimplyBS does not check what it finds there. The key for Apple's linker and SDK goes to one step, before any code from elsewhere runs in the job. Each also reports one hash of its build as a job output. Never make them copies in a matrix: those share their outputs, and the last one to set an output wins, so code in one could also set the hash of the other.

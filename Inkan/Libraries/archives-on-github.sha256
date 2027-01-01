@@ -1,0 +1,15 @@
+# The libraries as .github/workflows/release.yml builds them. The hashes depend
+# on the folder, the Xcode and the SDK, so they hold on GitHub's Macs only.
+# Two builds from nothing on two machines gave them. CLAUDE.md says when they
+# may change ("The release workflow").
+4b5b7a18830d1704ad7c8b99fb14ad9f1a7c8c9b4d9eca93cf0bff5a064db46e  Libraries/build/lib/libmonero_wallet2_api_c.a
+46dacedd7776812050f909889b8ca960d3484f0646fbb1510723a022a6017716  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libboost_filesystem.a
+ae15cd92bae178170e26a164cf65f6d69c60a7e09dce75dee80e61324b830f17  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libboost_thread.a
+d6cf758d4d4dcb38642bf84ead3a8f6203dbb9fe8967f169e0cda090c059654b  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libboost_chrono.a
+032f364de7636632332e40d08d0aaf70040edddf08c92bb33114344ca1a79b40  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libboost_serialization.a
+0c8ca47a40356e2af2439b5657c33d46c602e51264158965d655c3d8e01030ef  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libboost_program_options.a
+3c5f8f72d698799820ba43697a45795a0cbc87da32c6f06fbeaceae4ad2eed6e  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libssl.a
+a3526c5e1a76440a27b054cf3b325a86e4ae5836e4ff733e89f36729b23bc4da  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libcrypto.a
+ad6fb823367fded2bc049969f88865c515e2725cd7ba17783c19e0c0adc2c271  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libsodium.a
+d6fccfe8f1f92f78fe296a6dcb3f993ae8373005b9439c4581c1e385287cdd7e  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libunbound.a
+c12b89ac4dc146d308734e3a98337b06e05e3d225b120af9858680c2fcccf053  Libraries/monero_c/contrib/depends/armv7-apple-ios/lib/libzmq.a

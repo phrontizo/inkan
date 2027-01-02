@@ -73,7 +73,7 @@ The simulator tests must pass in any order. They share one running app, and a te
 - **PackageTests** (25): `make-deb.py` on a small app: contents, owners, modes, signature, control file and checksum of the package, formats the phone's dpkg can read, the same bytes from the same app, each refusal, the app left as it was (also when the output folder is in it under another name), a warning if a file names the home folder, nothing half written, and the commands in README.md naming this version
 - **PackageScriptTests** (9): the scripts that dpkg runs, with every argument it passes and with stand-ins for `dpkg`, `killall`, `su` and `uicache`: no older version over a newer one (also one that `deploy.sh` copied), the app ended first, the home screen refreshed, nothing named in the wallet's folder, and a text saying that the wallet stays
 - **ReleaseCheckTests** (14): `release-checks.py`: the tag and the version, two builds that are the same or differ in any part, a build that is not the one its job reported, the hashes in the repository (absent, incomplete, other ones, new ones on request), builds that are not whole, and only the compared app taken for the release
-- **WorkflowTests** (15): `.github/workflows/release.yml`, read with the YAML parser of the Ruby that macOS has: its rules, and a list of changes that each break one and must be noticed; its commands with stand-ins for `curl`, `git` and `gh`; that README.md offers no download yet
+- **WorkflowTests** (15): `.github/workflows/release.yml`, read with the YAML parser of the Ruby that macOS has: its rules, and a list of changes that each break one and must be noticed; its commands with stand-ins for `curl`, `git` and `gh`; that README.md says how to check a download before installing it, with the command from the release's notes
 
 ## Quick Build Checks (compile-only, for review/fix workflows)
 
@@ -131,7 +131,8 @@ SSH_OPTIONS=(
     -o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1
 )
 ldid -SInkan/Scripts/Inkan.entitlements Inkan/build/Inkan.app/Inkan
-ldid -e Inkan/build/Inkan.app/Inkan   # must show application-identifier and keychain-access-groups
+# This must show application-identifier and keychain-access-groups:
+ldid -e Inkan/build/Inkan.app/Inkan
 ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "rm -rf /Applications/.Inkan.new"
 scp -O -P 2222 "${SSH_OPTIONS[@]}" -r Inkan/build/Inkan.app root@localhost:/Applications/.Inkan.new
 ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "chmod -R 755 /Applications/.Inkan.new && chown -R root:wheel /Applications/.Inkan.new && test -s /Applications/.Inkan.new/Inkan && { killall Inkan || true; } && rm -rf /Applications/Inkan.app && mv /Applications/.Inkan.new /Applications/Inkan.app"
@@ -146,7 +147,7 @@ ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "su -c uicache mobile"
 
 The SSH options are needed because the phone's OpenSSH is old and current macOS does not offer these algorithms by default. `deploy.sh` sets them too.
 
-**Package:** `make-deb.py` makes a Debian package of the built app (README.md, "As a package"). Its `preinst` stops an older version from replacing a newer one, but can only compare version numbers. Raise `CFBundleShortVersionString` in `Info.plist` for each release, and always when a file format changes.
+**Package:** `make-deb.py` makes a Debian package of the built app (README.md, "Make the package yourself"). Its `preinst` stops an older version from replacing a newer one, but can only compare version numbers. Raise `CFBundleShortVersionString` in `Info.plist` for each release, and always when a file format changes.
 
 **Entitlements:** `Inkan/Scripts/Inkan.entitlements` gives the app its Keychain group, `com.phrontizo.inkan`. Never change the group or the application identifier, and never sign without this file. The Keychain keeps the device key under the group. Under another group the app would not find the key. At its first launch it would at once make a new key and replace the counter, and then refuse every passphrase for an hour. From that launch on, signing correctly again does not bring the old state back: the app would find the old key, could not read the new counter with it, and would refuse every passphrase for another hour. An earlier version would wipe the wallet. After any change to the signing, check on the phone that the Keychain works: enter a wrong passphrase, end the app, start it, and enter another. It must say 2/10.
 
@@ -193,7 +194,7 @@ A mismatch is suspicious when nobody rebuilt the libraries. Find out why before 
 
 ### The release workflow
 
-`.github/workflows/release.yml` runs in the public repository only. A run by hand on 1 January 2027 gave two equal builds and the hashes that are committed. It has not made a release yet, so the release job has never run. A tag `vX.Y` that matches `CFBundleShortVersionString` starts it, or somebody by hand on `main`. Started by hand, it does everything but the release.
+`.github/workflows/release.yml` runs in the public repository only. A run by hand on 1 January 2027 gave two equal builds and the hashes that are committed. The tag `v1.1` gave the first release on 2 January 2027. A tag `vX.Y` that matches `CFBundleShortVersionString` starts it, or somebody by hand on `main`. Started by hand, it does everything but the release.
 
 1. **check** refuses any other start. It also refuses a tag while there is no `Inkan/Libraries/archives-on-github.sha256`.
 2. **build-1** and **build-2**, from nothing, at the same time on separate Macs. They are two jobs with one definition (a YAML anchor and its alias), so they cannot drift apart. Nothing is restored from an earlier run, because SimplyBS does not check what it finds there. The key for Apple's linker and SDK goes to one step, before any code from elsewhere runs in the job. Each also reports one hash of its build as a job output. Never make them copies in a matrix: those share their outputs, and the last one to set an output wins, so code in one could also set the hash of the other.
@@ -209,7 +210,7 @@ A mismatch is suspicious when nobody rebuilt the libraries. Find out why before 
 - **The first file** comes from a run by hand, which proposes it if the two builds are the same. Compare the build info of that run with your own, then commit the file.
 - **New hashes:** if the libraries change (see "Rebuilding the libraries"), or the Xcode, the toolchain archive or a folder in the workflow does, start it by hand with `new_hashes`. Then commit what it proposes. If the hashes differ and nobody meant to change anything, find out why first.
 - **Rules:** `WorkflowTests` checks them (triggers, permissions, actions named by commit, nothing restored, the key in one step, what the release job may do). It lists every step in order, what each action is given, and every variable, so a harmless change there fails too. Of the commands inside a step it checks only some. Change these tests only if a rule is meant to change. GitHub takes anchors and aliases, but no merge keys (`<<`), which Ruby's parser would accept.
-- **`ldid`:** the workflow signs with another one than `brew install ldid` gives. Nobody has started an app on a phone that it signed. See "Entitlements" for what to check.
+- **`ldid`:** the workflow signs with another one than `brew install ldid` gives. For version 1.1 both (v2.1.5-procursus8 and 2.1.5) gave the same signed program, byte for byte, and the Keychain worked on the phone. After a change of either, see "Entitlements" for what to check.
 - **Limit:** the hashes of the libraries are those that the build job reports. Code that took over both build jobs in the same way could report the right ones and still change the app.
 
 ### What `build-app.sh` checks

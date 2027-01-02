@@ -6,6 +6,7 @@ Inkan is an air-gapped Monero signer for a jailbroken iPhone 4. It keeps the pri
 
 - **Version 1.0 works on a real phone.** On 31 December 2026 a wallet created in it on an iPhone 4 (iOS 7.1.2) signed a real payment. Cake Wallet sent it, and the Monero network confirmed it. Importing a wallet from its 25 words has been tried on the phone as well.
 - **This is version 1.1.** It changes how wrong passphrases are counted, how QR codes are read, when Inkan locks, and the Monero library. On 1 January 2027 it replaced version 1.0 on the same phone. It opened the wallet that was there, counted wrong passphrases, synced with Cake Wallet, locked after five minutes, and signed a real payment. Cake Wallet sent it, and the Monero network confirmed it.
+- **You can download it** as a [package](#download-the-package) that GitHub's computers built. On 2 January 2027 that package was installed on the same phone. It opened the wallet that was there, went on counting wrong passphrases and synced with Cake Wallet.
 - Inkan has been tried on one phone, with few payments. Start with a small amount, and keep your 25 words on paper.
 - Nobody has audited the code.
 - The [roadmap](todo.md) lists ideas for later versions.
@@ -29,6 +30,10 @@ Inkan is an air-gapped Monero signer for a jailbroken iPhone 4. It keeps the pri
 
 ### Mac
 
+To install the package, a Mac needs [Homebrew](https://brew.sh) and two programs from it: `brew install libimobiledevice gh`. The first brings `iproxy`, which reaches the phone over USB. The second is GitHub's own program, which checks where the package comes from.
+
+To build Inkan yourself:
+
 - A current Xcode. Its compiler builds everything. Last used: Xcode 27.3.
 - Xcode 13.4.1, for its linker and its iOS 15.5 SDK (see step 1 below)
 - Python 3
@@ -37,6 +42,8 @@ Inkan is an air-gapped Monero signer for a jailbroken iPhone 4. It keeps the pri
 - `ldid` and `libimobiledevice`, to sign the app and copy it to the phone (the tests of the build scripts need `ldid` too): `brew install ldid libimobiledevice`
 
 ## Building
+
+You can skip this if you install the [package](#download-the-package).
 
 Nobody has followed steps 1 to 3 as written from a new checkout yet.
 
@@ -140,7 +147,57 @@ The first `passwd` changes the password of `root`, the second that of `mobile`. 
 
 Before you install a new version, make sure that you have the 25 words of your wallet on paper.
 
-Connect the iPhone by USB. `deploy.sh` has installed the app on an iPhone 4 with iOS 7.1.2. The commands under it do the same, but nobody has tried them as written.
+Connect the iPhone by USB. There are two ways: download the package, or build Inkan yourself and copy it with `deploy.sh`.
+
+### Download the package
+
+First [prepare the phone](#preparing-the-phone) and change both passwords. If there is a wallet on the phone, have its 25 words on paper, and do not install an older version than the one that saved it.
+
+Each [release](https://github.com/phrontizo/inkan/releases) has a package that GitHub's computers built from this repository. Two of them build the app from nothing, and there is a release only if both get the same one.
+
+**1. Download** the `.deb` file and the `.deb.sha256` file beside it. In Terminal, go to the folder they are in, for example with `cd ~/Downloads`.
+
+**2. Check the package** before you install it. `gh` needs a GitHub account: run `gh auth login` once.
+
+```bash
+shasum -a 256 -c com.phrontizo.inkan_1.1_iphoneos-arm.deb.sha256
+gh attestation verify com.phrontizo.inkan_1.1_iphoneos-arm.deb --repo phrontizo/inkan \
+    --signer-workflow phrontizo/inkan/.github/workflows/release.yml --source-ref refs/tags/v1.1
+```
+
+- The first command shows only that the download is complete. Somebody who replaced the package could replace the checksum too.
+- The second shows that this repository's workflow made the package from the tag `v1.1`. If it reports an error, do not install the package.
+
+Neither shows that the code is good, nor that GitHub's computers did what they were told. To check the second, [build it again and compare](#build-it-again-and-compare). Nobody has audited the code.
+
+**3. Install it.** The phone's SSH server is old, and connecting to it needs algorithms that a current macOS does not offer by default. `SSH_OPTIONS` turns them on.
+
+```bash
+SSH_OPTIONS=(
+    -o HostKeyAlgorithms=+ssh-rsa
+    -o PubkeyAcceptedAlgorithms=+ssh-rsa
+    -o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1
+)
+iproxy 2222 22 &
+sleep 2
+scp -O -P 2222 "${SSH_OPTIONS[@]}" com.phrontizo.inkan_1.1_iphoneos-arm.deb root@localhost:/var/root/
+ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "dpkg -i /var/root/com.phrontizo.inkan_1.1_iphoneos-arm.deb; rm /var/root/com.phrontizo.inkan_1.1_iphoneos-arm.deb"
+```
+
+If `iproxy` says that the address is already in use, the one you started under [Passwords](#passwords) is still running, and you can go on. `scp` and `ssh` ask for the password of `root`. `dpkg` came with Cydia. If it worked, its last line is `Setting up com.phrontizo.inkan (1.1) ...`, and Inkan is on the home screen. If Inkan was running, it has been ended. **Before you make or import a wallet, [turn on Airplane Mode](#before-you-make-a-wallet-turn-on-airplane-mode).**
+
+Only `root` can write to `/var/root`. In `/tmp` another program on the phone could change the package before `dpkg` installs it. The last command deletes the package from the phone again.
+
+- **Other versions of iOS.** The package installs only on iOS 7. On any other version `dpkg` refuses it and changes nothing.
+- **Older versions.** The package refuses to replace a newer Inkan, and says what to do if you must go back. It compares only the version numbers, so it cannot tell two builds of the same version apart.
+- **Together with `deploy.sh`.** You can use either on a phone where you have used the other. `dpkg` does not notice what `deploy.sh` copies: it goes on naming the version of the last package. Once such a copy has been removed, nothing on the phone says which version it was, and an older package is no longer refused.
+- **Removing.** With `iproxy` running and `SSH_OPTIONS` set as in step 3, `ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "dpkg -r com.phrontizo.inkan"` removes the app, also one that `deploy.sh` has copied since. If that copy has files that the package did not have, they stay in `/Applications/Inkan.app`, and you can delete that folder by hand. The wallet's encrypted files stay on the phone. To erase them, tap **Wipe Wallet** under **Settings** in Inkan before you remove it.
+- **Commands for the phone.** If the package refuses to install, it names commands to run as `root`. The `ssh` line above without its last part in quotation marks opens a shell on the phone for them.
+- **After `dpkg --purge`.** `dpkg` then no longer knows which version you had, and an older package is not refused. Do not install one while the wallet is on the phone: it may count the right passphrase as wrong, and the tenth attempt then erases the wallet.
+
+### Copy your own build with `deploy.sh`
+
+`deploy.sh` has installed the app on an iPhone 4 with iOS 7.1.2. The commands under it do the same, but nobody has tried them as written.
 
 ```bash
 ./Inkan/Scripts/deploy.sh
@@ -148,7 +205,7 @@ Connect the iPhone by USB. `deploy.sh` has installed the app on an iPhone 4 with
 
 The script signs the binary with `ldid`, opens an SSH tunnel over USB with `iproxy`, copies the app to `/Applications/`, sets its permissions and refreshes the home screen. The old app stays until the copy is complete. If an earlier `iproxy` still uses port 2222 on the Mac, the script stops it. If another program uses the port, the script says so and ends. The script does not touch wallet data. At the end it reminds you of the two [passwords](#passwords).
 
-By hand, in one terminal window. The phone's SSH server is old, and connecting to it needs algorithms that a current macOS does not offer by default. `SSH_OPTIONS` turns them on. `deploy.sh` does the same.
+By hand, in one terminal window. `SSH_OPTIONS` is the same as above. `deploy.sh` sets it too. `ldid -e` must show `application-identifier` and `keychain-access-groups`; if it does not, stop there.
 
 ```bash
 SSH_OPTIONS=(
@@ -157,7 +214,7 @@ SSH_OPTIONS=(
     -o KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1
 )
 ldid -SInkan/Scripts/Inkan.entitlements Inkan/build/Inkan.app/Inkan
-ldid -e Inkan/build/Inkan.app/Inkan   # must show application-identifier and keychain-access-groups
+ldid -e Inkan/build/Inkan.app/Inkan
 iproxy 2222 22 &
 ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "rm -rf /Applications/.Inkan.new"
 scp -O -P 2222 "${SSH_OPTIONS[@]}" -r Inkan/build/Inkan.app root@localhost:/Applications/.Inkan.new
@@ -165,35 +222,69 @@ ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "chmod -R 755 /Applications/.Inka
 ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "su -c uicache mobile"
 ```
 
-### As a package
+### Make the package yourself
 
-You can also put the app into a Debian package, which `dpkg` on the phone installs. Cydia uses `dpkg` itself, so a jailbroken phone with Cydia has it. **Nobody has installed such a package on a phone yet.** `deploy.sh` is the way that has been tried.
-
-If there is a wallet on the phone, have its 25 words on paper before you go on.
-
-Make the package from the app that `build-app.sh` has built:
+`make-deb.py` makes a package from the app that `build-app.sh` has built:
 
 ```bash
 python3 Inkan/Scripts/make-deb.py --output Inkan/build
 ```
 
-This writes `com.phrontizo.inkan_1.1_iphoneos-arm.deb` to `Inkan/build`, and a file with its SHA-256 checksum. The number is Inkan's version. The app in the package is signed as `deploy.sh` signs it. Do not publish the package: like the app, it can contain your user name. `make-deb.py` warns you if it finds the path of your home folder in it.
+This writes `com.phrontizo.inkan_1.1_iphoneos-arm.deb` to `Inkan/build`, and a file with its SHA-256 checksum. The number is Inkan's version. The app in the package is signed as `deploy.sh` signs it. Go to that folder with `cd Inkan/build`, and install the package as in step 3 of [Download the package](#download-the-package).
 
-To install it over USB, set `SSH_OPTIONS` as above, then:
+Do not publish a package that you have made on your own Mac: like the app, it can contain your user name. `make-deb.py` warns you if it finds the path of your home folder in it.
 
-```bash
-iproxy 2222 22 &
-scp -O -P 2222 "${SSH_OPTIONS[@]}" Inkan/build/com.phrontizo.inkan_1.1_iphoneos-arm.deb root@localhost:/var/root/
-ssh -p 2222 "${SSH_OPTIONS[@]}" root@localhost "dpkg -i /var/root/com.phrontizo.inkan_1.1_iphoneos-arm.deb; rm /var/root/com.phrontizo.inkan_1.1_iphoneos-arm.deb"
-```
+### Build it again and compare
 
-Only `root` can write to `/var/root`. In `/tmp` another program on the phone could change the package before `dpkg` installs it. The second command deletes the package again.
+If you build the released version yourself and get the same app, you know that GitHub built it from this source. Step 5 compares the package itself. **Nobody has tried these steps as written yet.** The libraries contain the names of the folders they were built in, so you need the same folders as on GitHub's Macs:
 
-- **Other versions of iOS.** The package installs only on iOS 7. On any other version `dpkg` refuses it and changes nothing.
-- **Older versions.** The package refuses to replace a newer Inkan, and says what to do if you must go back. It compares only the version numbers, so it cannot tell two builds of the same version apart.
-- **Together with `deploy.sh`.** You can use either on a phone where you have used the other. `dpkg` does not notice what `deploy.sh` copies: it goes on naming the version of the last package. Once such a copy has been removed, nothing on the phone says which version it was, and an older package is no longer refused.
-- **Removing.** `dpkg -r com.phrontizo.inkan` removes the app, also one that `deploy.sh` has copied since. If that copy has files that the package did not have, they stay in `/Applications/Inkan.app`, and you can delete that folder by hand. The wallet's encrypted files stay on the phone. To erase them, tap **Wipe Wallet** under **Settings** in Inkan before you remove it.
-- **After `dpkg --purge`.** `dpkg` then no longer knows which version you had, and an older package is not refused. Do not install one while the wallet is on the phone: it may count the right passphrase as wrong, and the tenth attempt then erases the wallet.
+1. Make a user named `runner` on a Mac, as an administrator, and log in as that user. This user needs Go and `ldid` too, see [Mac](#mac). If Terminal does not find `brew`, run `eval "$(/opt/homebrew/bin/brew shellenv)"` first.
+2. Install Xcode 27.3 as `/Applications/Xcode_27.3.app`. Install Xcode 13.4.1 and copy its SDK as in step 1 under [Building](#building). Then put both where GitHub's Macs have them. The linker has to be a link, because a copy does not find its libraries:
+
+   ```bash
+   T=~/work/_temp/tools/inkan-toolchain
+   mkdir -p $T/ld64-764/bin
+   cp -R ~/Dev/armv7-toolchain/iPhoneOS15.5.sdk $T/
+   ln -s /Applications/Xcode-13.4.1.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld $T/ld64-764/bin/ld
+   ```
+
+3. Get the sources of the release and build them. This takes hours. The build makes commits in its copy of Monero, and git needs a name for them; any will do:
+
+   ```bash
+   git clone --branch v1.1 --recursive https://github.com/phrontizo/inkan.git ~/work/inkan/inkan
+   cd ~/work/inkan/inkan
+   export DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer
+   export IOS_SDK=~/work/_temp/tools/inkan-toolchain/iPhoneOS15.5.sdk
+   export INK_LD=~/work/_temp/tools/inkan-toolchain/ld64-764/bin/ld
+   git config --global user.name build
+   git config --global user.email build@localhost
+   ./Inkan/Scripts/build-monero-c.sh
+   ./Inkan/Scripts/archive-manifest.sh write
+   ./Inkan/Scripts/build-app.sh
+   ```
+
+4. Download `inkan_1.1_unsigned.sha256` from the release and compare. Do it before `deploy.sh`, which changes the app when it signs it:
+
+   ```bash
+   shasum -a 256 -c ~/Downloads/inkan_1.1_unsigned.sha256
+   ```
+
+   Every line should end in `OK`. The pictures (`Icon*.png`) can differ if your Python compresses in another way. `Inkan` must not.
+
+5. The app in the package should be this one with a signature. To check that, make a package too, unpack both and compare the files:
+
+   ```bash
+   python3 Inkan/Scripts/make-deb.py --output Inkan/build
+   DEB=com.phrontizo.inkan_1.1_iphoneos-arm.deb
+   mkdir -p ~/compare/mine ~/compare/theirs
+   for PART in control data; do
+       tar -xOf Inkan/build/$DEB $PART.tar.gz | tar -xzf - -C ~/compare/mine
+       tar -xOf ~/Downloads/$DEB $PART.tar.gz | tar -xzf - -C ~/compare/theirs
+   done
+   diff -r ~/compare/mine ~/compare/theirs
+   ```
+
+   If `diff` prints nothing, they are the same. Again only the pictures may differ. For version 1.1, the `ldid` from Homebrew (2.1.5) gave the same signed program as the one on GitHub. The two `.deb` files can differ all the same, because another Python may have compressed them.
 
 ## Using it
 

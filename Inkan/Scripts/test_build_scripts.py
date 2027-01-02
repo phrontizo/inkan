@@ -2651,10 +2651,28 @@ class WorkflowTests(ReleaseCheckTest):
                 self.assertIn(rule, broken_rules(self.text[:start] + self.text[start:].replace(old, new, 1)))
         self.assertIn('settings of the workflow', broken_rules(self.text.replace('\njobs:\n', '\nenv:\n  BASH_ENV: x\n\njobs:\n')))
 
-    def test_the_readme_offers_no_download_yet(self):
-        # That waits for the owner, who has to try a package from GitHub on a phone first.
+    def test_the_readme_says_how_to_check_a_download_before_installing_it(self):
         with open(os.path.join(REPO, 'README.md')) as f:
-            self.assertNotRegex(f.read(), r'/releases\b|gh attestation')
+            readme = re.sub(r'\s*\\\n\s*', ' ', f.read())
+        with open(os.path.join(SCRIPTS, '..', 'Inkan', 'Resources', 'Info.plist'), 'rb') as f:
+            version = plistlib.load(f)['CFBundleShortVersionString']
+        package = 'com.phrontizo.inkan_%s_iphoneos-arm.deb' % version
+        # The same command as in the notes of the release
+        verify, = re.findall(r'^ *(gh attestation verify .*)$', self.step('release', 'Make the draft')['run'], re.MULTILINE)
+        for name, value in (('$PACKAGE', package), ('$GITHUB_REPOSITORY', 'phrontizo/inkan'),
+                            ('$GITHUB_REF', 'refs/tags/v' + version)):
+            verify = verify.replace(name, value)
+        self.assertNotIn('$', verify)
+        places = [readme.find(text) for text in (
+            'https://github.com/phrontizo/inkan/releases', 'shasum -a 256 -c %s.sha256\n' % package,
+            verify, '"dpkg -i /var/root/' + package)]
+        self.assertNotIn(-1, places)
+        self.assertEqual(places, sorted(places))
+        for text in ('from the tag `v%s`' % version, '`Setting up com.phrontizo.inkan (%s) ...`' % version):
+            self.assertIn(text, readme)
+        # What somebody who builds the release again gets and compares
+        self.assertEqual(set(re.findall(r'inkan_\S+?_unsigned\.sha256', readme)), {'inkan_%s_unsigned.sha256' % version})
+        self.assertEqual(set(re.findall(r'--branch (\S+)', readme)), {'v' + version})
 
     # --- The commands ---
 
